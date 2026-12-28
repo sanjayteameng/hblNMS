@@ -1,7 +1,7 @@
 export const DEVICE_CATALOG = {
-  // 'Lan Extender': {
-  //   models: ['5022', '5040', '5080'],
-  // },
+  'Lan Extender': {
+    models: ['5022', '5040', '5080'],
+  },
   // 'Ethernet Switch': {
   //   models: ['4Port', '8Port'],
   // },
