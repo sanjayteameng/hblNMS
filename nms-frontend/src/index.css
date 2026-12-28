@@ -1,0 +1,76 @@
+@import 'tailwindcss';
+
+/* index.css - Tailwind setup
+@tailwind base;
+@tailwind components;
+@tailwind utilities; */
+
+@layer components {
+  /* Custom styles */
+  .treeview-item {
+    padding: 0.5rem;
+    cursor: pointer;
+    font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+  }
+}
+
+/* Splitter styles */
+.cursor-ew-resize {
+  cursor: ew-resize;
+  width: 4px;
+  background-color: #2d2d2d;
+}
+
+.cursor-ns-resize {
+  cursor: ns-resize;
+  height: 4px;
+  background-color: #2d2d2d;
+}
+body {
+  font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+  font-size: 13px; /* Windows-like font size */
+  line-height: 1.5;
+}
+* {
+  user-select: none;
+}
+
+.w-2 {
+  background-color: transparent;
+  cursor: ew-resize;
+}
+
+.h-2 {
+  background-color: transparent;
+  cursor: ns-resize;
+}
+
+.w-2:hover,
+.h-2:hover {
+  background-color: rgba(0, 0, 0, 0.1);
+}
+* {
+  font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+}
+
+
+.left-arrow {
+  position: relative;
+  padding-left: 1.5rem;
+}
+
+.left-arrow::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 0;
+  height: 0;
+  border-top: 0.5rem solid transparent;
+  border-bottom: 0.5rem solid transparent;
+  border-right: 0.75rem solid;
+  border-right-color: inherit;
+  border-top-left-radius: 0.25rem;
+  border-bottom-left-radius: 0.25rem;
+}

@@ -1,0 +1,3867 @@
+const express = require("express");
+const router = express.Router();
+const jwt = require("jsonwebtoken");
+const moment = require("moment-timezone");
+const bcrypt = require("bcryptjs");
+const logger = require('./logger'); // Import Winston logger
+const { Pool } = require('pg'); // PostgreSQL client
+const { logUserActivity } = require("./logActivity");
+const ExcelJS = require('exceljs');
+const { PassThrough } = require('stream');
+
+const fs = require('fs').promises; // For reading logo file
+const path = require('path');
+module.exports = (pool, io, authenticateToken, authorizePrivilege, restrictToAdmin) => {
+  const { } = require('./snmp')(pool, io, logUserActivity, authorizePrivilege); // Pass pool instead of db
+  const getIstTimestamp = () => moment().tz("Asia/Kolkata").format("YYYY-MM-DD HH:mm:ss");
+
+  // Database query wrappers for PostgreSQL
+  const dbRunAsync = async (query, params) => {
+    const result = await pool.query(query, params);
+    return { rowCount: result.rowCount };
+  };
+
+  const dbGetAsync = async (query, params) => {
+    const result = await pool.query(query, params);
+    return result.rows[0] || null;
+  };
+
+  const dbAllAsync = async (query, params) => {
+    const result = await pool.query(query, params);
+    return result.rows;
+  };
+
+  // Transaction wrapper
+  const withTransaction = async (callback) => {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await callback(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  };
+
+  function generateIpAddresses(station_primary_id) {
+    try {
+      const id = parseInt(station_primary_id);
+      const maxId = 254 * 128; // 32512
+      if (isNaN(id) || id < 1 || id > maxId) {
+        throw new Error(`Station Primary ID must be between 1 and ${maxId}`);
+      }
+      if (id === 255) {
+        throw new Error("Station Primary ID 255 is not allowed.");
+      }
+
+      const primaryBase = '192.168.1.0';
+      const secondaryBase = '192.168.128.0';
+
+      let ipPartsPrimary = primaryBase.split('.');
+      let ipPartsSecondary = secondaryBase.split('.');
+
+      let thirdOctetIncrement = 0;
+      let fourthOctet = id;
+
+      if (id > 254) {
+        const hex = id.toString(16).toUpperCase().padStart(4, '0');
+        thirdOctetIncrement = parseInt(hex.slice(0, 2), 16);
+        fourthOctet = parseInt(hex.slice(2, 4), 16);
+
+        if (fourthOctet === 0 || fourthOctet === 255) {
+          throw new Error("Station Primary ID generates an IP address ending in 0 or 255, which is not allowed.");
+        }
+      }
+
+      ipPartsPrimary[2] = (parseInt(ipPartsPrimary[2]) + thirdOctetIncrement).toString();
+      ipPartsPrimary[3] = fourthOctet.toString();
+      ipPartsSecondary[2] = (parseInt(ipPartsSecondary[2]) + thirdOctetIncrement).toString();
+      ipPartsSecondary[3] = fourthOctet.toString();
+
+      const primary_ip = ipPartsPrimary.join('.');
+      const secondary_ip = ipPartsSecondary.join('.');
+
+      const isValidIP = (ip) => {
+        return (
+          /^(\d{1,3}\.){3}\d{1,3}$/.test(ip) &&
+          ip.split(".").every((num) => parseInt(num) <= 255)
+        );
+      };
+
+      if (!isValidIP(primary_ip) || !isValidIP(secondary_ip)) {
+        throw new Error("Station Primary ID generates an invalid IP address.");
+      }
+
+      return { primary_ip, secondary_ip };
+    } catch (error) {
+      return { primary_ip: null, secondary_ip: null };
+    }
+  }
+
+
+  router.get("/api/hierarchical-data", authenticateToken, async (req, res) => {
+    res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    try {
+      const query = "SELECT * FROM hierarchical_items WHERE type = $1";
+      const rows = await dbAllAsync(query, ["device"]);
+      res.json(rows);
+    } catch (err) {
+      logger.error(`Error fetching devices: ${err.message}`);
+      res.status(500).json({ error: "Failed to fetch devices" });
+    }
+  });
+
+  router.post("/api/hierarchical-data", authenticateToken, authorizePrivilege("HP"), async (req, res) => {
+    //console.log(req.body);
+    const {
+      name,
+      type,
+      parent_id,
+      description,
+      ip_address,
+      x_coordinate,
+      y_coordinate,
+      community,
+      device_type,
+      device_model,
+      division_name,     
+    } = req.body;
+
+ console.log("hi.....................");
+    console.log(req.body);
+
+    if (!name || !type || !device_type) {
+      return res.status(400).json({ error: "Name, type, and device_type are required" });
+    }
+
+    try {
+      await withTransaction(async (client) => {
+   
+        const existingIp = await dbGetAsync(
+            "SELECT id FROM hierarchical_items WHERE ip_address = $1 ",
+            [ip_address]
+          );
+          if (existingIp) {
+            throw new Error("IP already exists");
+          }
+
+
+        const existing = await dbGetAsync(
+          "SELECT id, name, ip_address FROM hierarchical_items WHERE (name = $1 AND type = 'device') OR (ip_address = $2 AND ip_address IS NOT NULL) ",
+          [name, ip_address]
+        );
+
+        if (existing) {
+          if (existing.name === name) {
+            throw new Error("A node with this name already exists");
+          }
+          if (existing.ip_address === ip_address) {
+            throw new Error("A node with this IP address already exists");
+          }
+          // if (existing.station_primary_id === station_primary_id) {
+          //   throw new Error("A node with this Station Primary ID already exists");
+          // }
+        }
+
+        const insertQuery = `
+          INSERT INTO hierarchical_items
+          (name, type, parent_id, description, ip_address, x_coordinate, y_coordinate, community, device_type, device_model, division_name )
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11 )
+          RETURNING *
+        `;
+        const values = [
+          name,
+          type,
+          parent_id || null,
+          description || null,
+          ip_address || null,
+          x_coordinate || 0,
+          y_coordinate || 0,
+          community,
+          device_type,
+          device_model,
+          division_name || null,
+         
+        ];
+
+//         console.log(device_model);
+//          console.log("hi.....................");
+//         console.log(ip_address);
+
+        const newNode = (await client.query(insertQuery, values)).rows[0];
+ 
+        console.log(newNode);
+
+
+        // const ioCount = device_type === "FNMUX FIELD UNIT" ? 64 : device_type === "FNMUX CENTRAL UNIT" ? 256 : 0;
+        // if (ioCount > 0 && station_primary_id) {
+        //   const insertAspectQuery = `
+        //     INSERT INTO config_mapping_io_aspect_name
+        //     ("Station_name", "Station_id", type, io_number, input_value, output_value)
+        //     VALUES ($1, $2, $3, $4, $5, $6)
+        //   `;
+        //   const aspectPromises = [];
+        //   for (let i = 1; i <= ioCount; i++) {
+        //     aspectPromises.push(
+        //       client.query(insertAspectQuery, [
+        //         name,
+        //         station_primary_id,
+        //         station_mode,
+        //         i,
+        //         null,
+        //         null,
+        //       ])
+        //     );
+        //   }
+        //   await Promise.all(aspectPromises);
+        // }
+
+
+
+        io.emit("nodeCreated", newNode);
+
+  
+// ===== Activity Log =====
+await new Promise((resolve, reject) => {
+  logUserActivity(pool)((req) => ({
+    action: "CREATE_NODE",
+    details: JSON.stringify({
+      id: newNode.id,
+      name: newNode.name,
+      type: newNode.type,
+      parent_id: newNode.parent_id,
+      ip_address: newNode.ip_address,
+      device_type: newNode.device_type,
+      device_model: newNode.device_model,
+      division_name: newNode.division_name,
+      community: newNode.community,
+      x_coordinate: newNode.x_coordinate,
+      y_coordinate: newNode.y_coordinate,
+      ipAddress: req.ip || req.connection?.remoteAddress,
+      user_id: req.user?.id || req.user?.userId,
+      username: req.user?.username,
+    }),
+  }))(req, res, (err) => {
+    if (err) {
+      logger.error(`Logging failed for CREATE_NODE: ${err.message}`);
+      reject(err);
+    } else {
+      resolve();
+    }
+  });
+});
+     
+        res.status(201).json(newNode);
+      });
+    } catch (err) {
+      logger.error(`Error creating node or rasta: ${err.message}`);
+      res.status(500).json({ error: "Failed to create node or rasta connections", details: err.message });
+    }
+  });
+
+  router.get("/api/all-hierarchical-data", authenticateToken, async (req, res) => {
+    res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    try {
+      const rows = await dbAllAsync("SELECT * FROM hierarchical_items", []);
+      res.json(rows);
+    } catch (err) {
+      logger.error(`Error fetching hierarchical data: ${err.message}`);
+      res.status(500).json({ error: "Failed to fetch data" });
+    }
+  });
+
+  router.patch("/api/hierarchical-data/:nodeId", authenticateToken, authorizePrivilege("HP"), async (req, res) => {
+    const nodeId = parseInt(req.params.nodeId, 10);
+
+ //console.log("nodeId..",nodeId);
+    const {
+      name,
+     // type,
+    //  parent_id,
+     // description,
+      //ip_address,
+      station_ip,
+      x_coordinate,
+      y_coordinate,
+      community,
+      device_type,
+      //device_type,
+      model,
+      division_name,
+      // station_primary_id,
+      // station_mode,
+      // no_of_client_stations,
+      // server_type,
+      // standby_ip,
+      // standby_id,
+      // mapped,
+      // mapped_to_node_id,
+      // mapped_to_standby_id,
+    } = req.body;
+
+ console.log("1.............");
+ console.log(req.body);
+  console.log("2.............");
+
+    let client;
+    try {
+      client = await pool.connect();
+  
+   // try {
+
+       
+      const currentNode = await dbGetAsync(
+        "SELECT id, name, type, ip_address FROM hierarchical_items WHERE id = $1",
+        [nodeId]
+      );
+
+      if (!currentNode) {
+        logger.error(`PATCH failed: Node ID ${nodeId} not found`);
+        return res.status(404).json({ error: "Node not found" });
+      }
+
+
+      const originalName = currentNode.name;
+      const originalIpAddress = currentNode.ip_address;
+     // const originalStationPrimaryId = currentNode.station_primary_id;
+      const isDevice = currentNode.type === "device";
+//      console.log("5.............");
+//  console.log(originalName);
+//  console.log(originalIpAddress);
+
+//   console.log(nodeId);
+//  console.log(name);
+
+//   console.log(type);
+//  console.log(ip_address);
+
+
+
+      // if (name || ip_address) {
+      //   const existing = await dbGetAsync(
+      //     `SELECT id, name, ip_address
+      //     FROM hierarchical_items
+      //     WHERE (
+      //       (name = $1 AND type = $2) OR
+      //       (ip_address = $3 AND ip_address IS NOT NULL)
+      //     )
+      //     AND id != $4`,
+      //     [
+      //       name || originalName,
+      //       type || currentNode.type,
+      //       ip_address || originalIpAddress,
+      //       nodeId
+      //     ]
+      //   );
+
+
+      //   if (existing) {
+      //     if (existing.name === name) {
+      //       logger.error(`PATCH failed: Duplicate name ${name}`);
+      //       return res.status(409).json({ message: "A node with this name already exists" });
+      //     }
+
+      //     if (existing.ip_address === ip_address) {
+      //       logger.error(`PATCH failed: Duplicate ip_address ${ip_address}`);
+      //       return res.status(409).json({ message: "A node with this IP address already exists" });
+      //     }
+      //   }
+      // }
+
+
+console.log(station_ip);
+ console.log(x_coordinate);
+ console.log(y_coordinate);
+console.log(community);
+console.log(model);
+console.log(division_name);
+
+console.log(originalName);
+console.log(originalIpAddress);
+
+
+      //   await client.query(
+      // division_name,
+      //         "UPDATE hierarchical_items SET ip_address = $1, x_coordinate = $2,  y_coordinate= $3,  community= $4, device_model= $5, division_name= $6, WHERE node_name = $7 AND ip_address = $8",
+      //         [ip_address, x_coordinate, y_coordinate, community, model, division_name, originalName, originalIpAddress]
+      //       );
+
+//  await withTransaction(async (client) => {
+        if(x_coordinate == undefined || y_coordinate == undefined)
+        {
+
+          await client.query(
+          `UPDATE hierarchical_items
+          SET ip_address = $1,     
+          community = $2,
+          device_model = $3,
+          device_type = $4,
+          division_name = $5,
+          name = $6
+          WHERE name = $7
+          AND ip_address = $8`,
+          [
+          station_ip,  
+          community,
+          model,
+          device_type,
+          division_name,
+          name,
+          originalName,
+          originalIpAddress
+          ]
+          );
+
+        }
+        else 
+        {
+
+           await client.query(
+          `UPDATE hierarchical_items
+          SET x_coordinate = $1,     
+          y_coordinate = $2
+          WHERE name = $3
+          AND ip_address = $4`,
+          [
+          x_coordinate,  
+          y_coordinate,          
+          originalName,
+          originalIpAddress
+          ]
+          );
+
+        }
+//  });
+
+
+      // const updateFields = [];
+      // const values = [];
+      // let paramIndex = 1;
+
+      // if (name !== undefined) {
+      //   updateFields.push(`name = $${paramIndex++}`);
+      //   values.push(name);
+      // }
+      // if (type !== undefined) {
+      //   updateFields.push(`type = $${paramIndex++}`);
+      //   values.push(type);
+      // }
+      
+      // if (description !== undefined) {
+      //   updateFields.push(`description = $${paramIndex++}`);
+      //   values.push(description);
+      // }
+      // if (ip_address !== undefined) {
+      //   updateFields.push(`ip_address = $${paramIndex++}`);
+      //   values.push(ip_address);
+      // }
+      // if (x_coordinate !== undefined) {
+      //   updateFields.push(`x_coordinate = $${paramIndex++}`);
+      //   values.push(x_coordinate);
+      // }
+      // if (y_coordinate !== undefined) {
+      //   updateFields.push(`y_coordinate = $${paramIndex++}`);
+      //   values.push(y_coordinate);
+      // }
+      // if (community !== undefined) {
+      //   updateFields.push(`community = $${paramIndex++}`);
+      //   values.push(community);
+      // }
+      // if (device_type !== undefined) {
+      //   updateFields.push(`device_type = $${paramIndex++}`);
+      //   values.push(device_type);
+      // }
+      // if (device_model !== undefined) {
+      //   updateFields.push(`device_model = $${paramIndex++}`);
+      //   values.push(device_model);
+      // }
+      // if (division_name !== undefined) {
+      //   updateFields.push(`division_name = $${paramIndex++}`);
+      //   values.push(division_name);
+      // }
+
+      // if (updateFields.length === 0) {
+      //   logger.warn(`PATCH warning: No fields to update for node ID ${nodeId}`);
+      //   return res.status(400).json({ error: "No fields to update" });
+      // }
+
+      // const istTimestamp = getIstTimestamp();
+      // updateFields.push(`updated_at = $${paramIndex++}`);
+      // values.push(istTimestamp);
+      // values.push(nodeId);
+      // await withTransaction(async (client) => {
+      //   const query = `UPDATE hierarchical_items SET ${updateFields.join(", ")} WHERE id = $${paramIndex}`;
+      //   const result = await client.query(query, values);
+
+      //   if (result.rowCount === 0) {
+      //     logger.warn(`PATCH warning: No rows updated for node ID ${nodeId}. Current values may match request.`);
+      //     const unchangedNode = await dbGetAsync("SELECT * FROM hierarchical_items WHERE id = $1", [nodeId]);
+      //     return res.status(200).json({
+      //       message: `Node ID ${nodeId} unchanged (no update needed)`,
+      //       node: unchangedNode,
+      //     });
+      //   }
+
+      //   if (isDevice) {
+      //     if (ip_address !== undefined && ip_address !== originalIpAddress && originalIpAddress !== null) {
+      //       await client.query(
+      //         "UPDATE alarm_tb SET ip_address = $1 WHERE node_name = $2 AND ip_address = $3",
+      //         [ip_address, originalName, originalIpAddress]
+      //       );
+      //     }
+
+      //     if (name !== undefined && name !== originalName) {
+      //       await client.query(
+      //         "UPDATE alarm_tb SET node_name = $1 WHERE node_name = $2",
+      //         [name, originalName]
+      //       );
+      //     }
+
+         
+      //   }
+
+      //   const updatedNodeResult = await client.query("SELECT * FROM hierarchical_items WHERE id = $1", [nodeId]);
+      //   const updatedNode = updatedNodeResult.rows[0];
+        
+      //   // Log the activitysssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss
+      //   // Detect if only x/y coordinates were updated — no other changes
+      //     const onlyXYUpdated =
+      //       Object.keys(req.body).every((key) =>
+      //         ["x_coordinate", "y_coordinate"].includes(key)
+      //       ) &&
+      //       (req.body.x_coordinate !== undefined || req.body.y_coordinate !== undefined);
+
+      //     // Skip logging if only coordinates changed
+      //     if (!onlyXYUpdated) {
+      //       await logUserActivity(pool)((req) => ({
+      //         action: "UPDATE_NODE",
+      //         details: {
+      //           nodeId,
+      //           originalName,
+      //           ipAddress: req.ip || req.connection.remoteAddress,
+      //           user_id: req.user?.id,
+      //           username: req.user?.username,
+      //           timestamp: istTimestamp,
+      //         },
+      //       }))(req, null, (err) => {
+      //         if (err) {
+      //           logger.error(`Logging failed for UPDATE_NODE on node ${nodeId}: ${err.message}`);
+      //         }
+      //       });
+      //     }
+
+
+      const updatedNodeResult = await client.query("SELECT * FROM hierarchical_items WHERE id = $1", [nodeId]);
+      const updatedNode = updatedNodeResult.rows[0];
+      io.emit("nodeUpdated", updatedNode);
+      await new Promise((resolve, reject) => {
+  logUserActivity(pool)((req) => ({
+    action: "UPDATE_NODE",
+    details: JSON.stringify({
+      node_id: nodeId,
+      original_name: originalName,
+      original_ip: originalIpAddress,
+      updated_name: updatedNode.name,
+      updated_ip: updatedNode.ip_address,
+      device_type: updatedNode.device_type,
+      device_model: updatedNode.device_model,
+      division_name: updatedNode.division_name,
+      community: updatedNode.community,
+      x_coordinate: updatedNode.x_coordinate,
+      y_coordinate: updatedNode.y_coordinate,
+      ipAddress: req.ip || req.connection?.remoteAddress,
+      user_id: req.user?.id || req.user?.userId,
+      username: req.user?.username,
+    }),
+  }))(req, res, (err) => {
+    if (err) {
+      logger.error(`Logging failed for UPDATE_NODE: ${err.message}`);
+      reject(err);
+    } else {
+      resolve();
+    }
+  });
+});
+      res.status(200).json({
+          message: `Node ID ${nodeId} updated successfully`,
+          node: updatedNode,
+        });
+
+      //   io.emit("nodeUpdated", updatedNode);
+      //   res.status(200).json({
+      //     message: `Node ID ${nodeId} updated successfully`,
+      //     node: updatedNode,
+      //   });
+      // });
+    } catch (err) {
+      logger.error(`PATCH error for node ID ${nodeId}: ${err.message}`);
+      res.status(500).json({ error: "Server error while processing request", details: err.message });
+    }
+    finally {
+       client.release();
+    }
+
+  });
+
+
+router.delete(
+  "/api/hierarchical-data/:nodeId",
+  authenticateToken,
+  async (req, res) => {
+    const nodeId = req.params.nodeId;
+
+    console.log("Delete request received for nodeId:", nodeId);
+
+    const {
+      userId,
+      password,
+      forceDelete = false,
+    } = req.body;
+
+    if (!nodeId) {
+      return res.status(400).json({
+        error: "Node ID is required for deletion",
+      });
+    }
+
+    if (!userId || !password) {
+      return res.status(400).json({
+        error: "User ID and password are required",
+      });
+    }
+
+    let client;
+
+    try {
+      client = await pool.connect();
+
+      // ============================================================
+      // START TRANSACTION
+      // ============================================================
+      await client.query("BEGIN");
+
+      // ============================================================
+      // VERIFY USER
+      // ============================================================
+      const userResult = await client.query(
+        `
+        SELECT
+          "userId",
+          password_hash,
+          privilege_level
+        FROM users
+        WHERE "userId" = $1
+          AND is_active = TRUE
+        `,
+        [userId]
+      );
+
+      const user = userResult.rows[0];
+
+      if (!user) {
+        await client.query("ROLLBACK");
+
+        return res.status(401).json({
+          error: "Invalid user ID",
+        });
+      }
+
+      // Verify logged-in user
+      if (
+        req.user.userId !== userId &&
+        req.user.username !== userId
+      ) {
+        await client.query("ROLLBACK");
+
+        return res.status(403).json({
+          error: "Invalid credentials.",
+        });
+      }
+
+      // Verify password
+      if (!(await bcrypt.compare(password, user.password_hash))) {
+        await client.query("ROLLBACK");
+
+        return res.status(401).json({
+          error: "Invalid password",
+        });
+      }
+
+      // Force delete privilege check
+      if (
+        forceDelete &&
+        user.privilege_level === "LP"
+      ) {
+        await client.query("ROLLBACK");
+
+        return res.status(403).json({
+          error: "Force deletion requires higher privileges",
+        });
+      }
+
+      // ============================================================
+      // FETCH NODE DETAILS
+      // ============================================================
+      const nodeResult = await client.query(
+        `
+        SELECT
+          id,
+          name,
+          type,
+          ip_address
+        FROM hierarchical_items
+        WHERE id = $1
+        `,
+        [nodeId]
+      );
+
+      const node = nodeResult.rows[0];
+
+      if (!node) {
+        await client.query("ROLLBACK");
+
+        return res.status(404).json({
+          error: "Node not found",
+        });
+      }
+
+      const isDevice = node.type === "device";
+      const nodeName = node.name;
+      const nodeIpAddress = node.ip_address;
+
+      console.log("Node details:", {
+        nodeId,
+        nodeName,
+        nodeIpAddress,
+        nodeType: node.type,
+      });
+
+      // ============================================================
+      // ARCHIVE NODE ALARMS
+      // unified_alarm_tb -> unified_alarm_tb_archive
+      // ============================================================
+
+      let archivedCount = 0;
+      let deletedAlarmCount = 0;
+
+      if (isDevice) {
+        /*
+         * Match alarms using node name.
+         *
+         * If your unified_alarm_tb uses "Name" for the node name,
+         * this will archive all alarms belonging to this node.
+         */
+
+        const alarmWhereClause = `
+          WHERE "Name" = $1
+        `;
+
+        const alarmParams = [nodeName];
+
+        // ----------------------------------------------------------
+        // Count alarms
+        // ----------------------------------------------------------
+        const countQuery = `
+          SELECT COUNT(*) AS count
+          FROM unified_alarm_tb
+          ${alarmWhereClause}
+        `;
+
+        const countResult = await client.query(
+          countQuery,
+          alarmParams
+        );
+
+        const recordsToMove = parseInt(
+          countResult.rows[0].count,
+          10
+        );
+
+        console.log(
+          `Alarms found for node ${nodeName}:`,
+          recordsToMove
+        );
+
+        if (recordsToMove > 0) {
+          // --------------------------------------------------------
+          // Archive alarms
+          // --------------------------------------------------------
+          const archiveQuery = `
+            INSERT INTO unified_alarm_tb_archive (
+              "id",
+              "Name",
+              "IPAddress",
+              "DeviceType",
+              "AlarmID",
+              "Status",
+              "Category",
+              "FirstReportTime",
+              archived_at
+            )
+            SELECT
+              "id",
+              "Name",
+              "IPAddress",
+              "DeviceType",
+              "AlarmID",
+              "Status",
+              "Category",
+              "FirstReportTime",
+              $2
+            FROM unified_alarm_tb
+            ${alarmWhereClause}
+          `;
+
+          const archiveParams = [
+            ...alarmParams,
+            new Date().toISOString(),
+          ];
+
+          await client.query(
+            archiveQuery,
+            archiveParams
+          );
+
+          archivedCount = recordsToMove;
+
+          console.log(
+            `Archived ${archivedCount} alarms for node ${nodeName}`
+          );
+
+          // --------------------------------------------------------
+          // Delete alarms from active table
+          // --------------------------------------------------------
+          const deleteAlarmQuery = `
+            DELETE FROM unified_alarm_tb
+            ${alarmWhereClause}
+          `;
+
+          const deleteAlarmResult = await client.query(
+            deleteAlarmQuery,
+            alarmParams
+          );
+
+          deletedAlarmCount =
+            deleteAlarmResult.rowCount;
+
+          console.log(
+            `Deleted ${deletedAlarmCount} alarms from active table`
+          );
+        }
+      }
+
+      // ============================================================
+      // DELETE NODE
+      // ============================================================
+      const deleteResult = await client.query(
+        `
+        DELETE FROM hierarchical_items
+        WHERE id = $1
+        `,
+        [nodeId]
+      );
+
+      if (deleteResult.rowCount === 0) {
+        await client.query("ROLLBACK");
+
+        return res.status(404).json({
+          error: "Node not found or already deleted",
+        });
+      }
+
+      // ============================================================
+      // COMMIT TRANSACTION
+      // ============================================================
+      await client.query("COMMIT");
+
+      console.log(
+        `Node ${nodeId} deleted successfully`
+      );
+
+      // ============================================================
+      // BROADCAST NODE DELETED
+      // ============================================================
+      io.emit("nodeDeleted", {
+        nodeId,
+      });
+
+      // ============================================================
+      // LOG USER ACTIVITY
+      // ============================================================
+      await new Promise((resolve, reject) => {
+        logUserActivity(pool)((req) => ({
+          action: forceDelete
+            ? "FORCE_DELETE_NODE"
+            : "DELETE_NODE",
+
+          details: JSON.stringify({
+            node_id: nodeId,
+            node_name: nodeName,
+            node_type: node.type,
+            ip_address: nodeIpAddress || null,
+
+            archived_alarm_count: archivedCount,
+            deleted_alarm_count: deletedAlarmCount,
+
+            deleted_by: req.user?.username,
+            force_delete: forceDelete,
+
+            ipAddress:
+              req.ip ||
+              req.connection?.remoteAddress,
+
+            user_id:
+              req.user?.id ||
+              req.user?.userId,
+
+            username: req.user?.username,
+          }),
+        }))(req, res, (err) => {
+          if (err) {
+            logger.error(
+              `Logging failed for DELETE_NODE: ${err.message}`
+            );
+
+            reject(err);
+          } else {
+            resolve();
+          }
+        });
+      });
+
+      // ============================================================
+      // BROADCAST UPDATED ALARMS
+      // ============================================================
+      // await Promise.all([
+      //   broadcastAlarms("optical"),
+      //   broadcastAlarms("rasta"),
+      //   broadcastAlarms("io"),
+      //   broadcastAlarms("slotstatus"),
+      //   broadcastAlarms("health"),
+      //   broadcastAlarms("forcepickup"),
+      // ]);
+
+      // ============================================================
+      // SUCCESS RESPONSE
+      // ============================================================
+      return res.status(200).json({
+        message: `Node deleted successfully. ${archivedCount} alarms archived and ${deletedAlarmCount} alarms removed from active alarms.`,
+
+        nodeId,
+
+        archivedAlarmCount: archivedCount,
+
+        deletedAlarmCount: deletedAlarmCount,
+      });
+
+    } catch (err) {
+      // ============================================================
+      // ROLLBACK
+      // ============================================================
+      if (client) {
+        try {
+          await client.query("ROLLBACK");
+        } catch (rollbackError) {
+          logger.error(
+            `Rollback failed: ${rollbackError.message}`
+          );
+        }
+      }
+
+      // Foreign key dependency
+      if (err.code === "23503") {
+        return res.status(409).json({
+          error:
+            "Cannot delete node due to dependent records",
+        });
+      }
+
+      logger.error(
+        `Error deleting node: ${err.message}`
+      );
+
+      return res.status(500).json({
+        error:
+          "Server error while processing deletion",
+        details: err.message,
+      });
+
+    } finally {
+      if (client) {
+        client.release();
+      }
+    }
+  }
+);
+
+
+//   router.delete("/api/hierarchical-data/:nodeId", authenticateToken, async (req, res) => {
+   
+//     const nodeId = req.params.nodeId;
+//     console.log("Delete request received for nodeId:", nodeId);
+//     const { userId, password, forceDelete = false } = req.body;
+//      //console.log("Delete request received for nodeId:", nodeId, "by userId:", userId, "with forceDelete:", forceDelete);
+//     if (!nodeId) {
+//       return res.status(400).json({ error: "Node ID is required for deletion" });
+//     }
+//     if (!userId || !password) {
+//       return res.status(400).json({ error: "User ID and password are required" });
+//     }
+
+//     let client;
+//     try {
+//       client = await pool.connect();
+//       await client.query("BEGIN");
+
+//       // --- Verify user ---
+//       const userResult = await client.query(
+//         `SELECT "userId", password_hash, privilege_level 
+//         FROM users 
+//         WHERE "userId" = $1 AND is_active = TRUE`,
+//         [userId]
+//       );
+//       const user = userResult.rows[0];
+
+//       if (!user) {
+//         await client.query("ROLLBACK");
+//         return res.status(401).json({ error: "Invalid user ID" });
+//       }
+
+//       // 🧠 Verify that user performing deletion is the same as logged-in user
+//       if (req.user.userId !== userId && req.user.username !== userId) {
+//         await client.query("ROLLBACK");
+//         return res.status(403).json({
+//           error: "Invalid credentials.",
+//         });
+//       }
+
+//       if (!(await bcrypt.compare(password, user.password_hash))) {
+//         await client.query("ROLLBACK");
+//         return res.status(401).json({ error: "Invalid password" });
+//       }
+
+//       if (forceDelete && user.privilege_level === "LP") {
+//         await client.query("ROLLBACK");
+//         return res.status(403).json({ error: "Force deletion requires higher privileges" });
+//       }
+
+//       // --- Fetch node details ---
+  
+   
+//    const nodeResult = await client.query(
+//         `SELECT id, name, type, ip_address
+//         FROM hierarchical_items 
+//         WHERE id = $1`,
+//         [nodeId]
+//       );
+//       const node = nodeResult.rows[0];
+
+//       if (!node) {
+//         await client.query("ROLLBACK");
+//         return res.status(404).json({ error: "Node not found" });
+//       }
+
+//       const isDevice = node.type === "device";
+//       const nodeName = node.name;
+//   //    const stationPrimaryId = node.station_primary_id;
+//       const timestamp = getIstTimestamp();
+
+//       // --- Mapping checks for normal deletion ---
+// /*      if (!forceDelete && isDevice && node.station_mode === "Server" && stationPrimaryId) {
+//         const mappedClientsResult = await client.query(
+//           `SELECT id, name 
+//           FROM hierarchical_items 
+//           WHERE (mapped_to_node_id = $1 OR mapped_to_standby_id = $1) AND id != $2`,
+//           [stationPrimaryId, nodeId]
+//         );
+//         const mappedClients = mappedClientsResult.rows;
+//         if (mappedClients.length > 0) {
+//           await client.query("ROLLBACK");
+//           const clientNames = mappedClients.map(c => c.name).join(", ");
+//           return res.status(409).json({
+//             error: `Cannot delete server node '${nodeName}' because the following clients are linked to it: ${clientNames}`,
+//           });
+//         }
+//       }
+// */
+//       // --- Clear mappings for force deletion ---
+//   /*    if (forceDelete && isDevice) {
+//         const mappedClientsResult = await client.query(
+//           `SELECT id, name, mapped, mapped_to_node_id, mapped_to_standby_id 
+//           FROM hierarchical_items 
+//           WHERE (mapped_to_node_id = $1 OR mapped_to_standby_id = $1) AND id != $2`,
+//           [stationPrimaryId, nodeId]
+//         );
+//         const mappedClients = mappedClientsResult.rows;
+
+//         if (mappedClients.length > 0) {
+//           await client.query(
+//             `UPDATE hierarchical_items 
+//             SET mapped = FALSE, mapped_to_node_id = NULL, mapped_to_standby_id = NULL 
+//             WHERE mapped_to_node_id = $1 OR mapped_to_standby_id = $1`,
+//             [stationPrimaryId]
+//           );
+//         }
+
+//         if (node.station_mode === "Client") {
+//           await client.query(
+//             `UPDATE hierarchical_items 
+//             SET mapped = FALSE, mapped_to_node_id = NULL, mapped_to_standby_id = NULL 
+//             WHERE id = $1`,
+//             [nodeId]
+//           );
+//         }
+//       }
+//       */
+
+//       // --- Archive and delete alarms if device ---
+// /*      if (isDevice) {
+//         const ipConditions = [];
+//         const ipParams = [];
+//         let paramIndex = 1;
+
+//         if (node.primary_ip) {
+//           ipConditions.push(`"IPAddress" = $${paramIndex++}`);
+//           ipParams.push(node.primary_ip);
+//         }
+//         if (node.secondary_ip) {
+//           ipConditions.push(`"IPAddress" = $${paramIndex++}`);
+//           ipParams.push(node.secondary_ip);
+//         }
+
+//         if (ipConditions.length > 0) {
+//           const ipCondition = ipConditions.join(" OR ");
+//           const alarmTables = [
+//             { src: "rasta_alarm_tb", archive: "rasta_alarm_tb_archive" },
+//             { src: "alarm_tb", archive: "alarm_tb_archive" },
+//             { src: "optical_alarm_tb", archive: "optical_alarm_tb_archive" },
+//             { src: "slotstatus_tb", archive: "slotstatus_tb_archive" },
+//             { src: "status_tb", archive: "status_tb_archive" },
+//             { src: "forcepickup_alarm_tb", archive: "forcepickup_alarm_tb_archive" },
+//           ];
+
+//           for (const table of alarmTables) {
+//             const archiveQuery = `
+//               INSERT INTO ${table.archive} (
+//                 name, type, station_primary_id, "AlarmID", "Status", 
+//                 "FirstReportTime", "IPAddress", archived_at
+//               )
+//               SELECT DISTINCT 
+//                 name, type, station_primary_id, "AlarmID", "Status", 
+//                 "FirstReportTime", "IPAddress", 
+//                 $${paramIndex}::TIMESTAMP AS archived_at
+//               FROM ${table.src}
+//               WHERE ${ipCondition}
+//               ON CONFLICT DO NOTHING
+//             `;
+//             await client.query(archiveQuery, [...ipParams, timestamp]);
+
+//             const deleteQuery = `DELETE FROM ${table.src} WHERE ${ipCondition}`;
+//             await client.query(deleteQuery, ipParams);
+//           }
+//         }
+//       }
+
+//       */
+
+//       // --- Delete related configurations ---
+//  /*     if (stationPrimaryId) {
+//         await client.query(
+//           `DELETE FROM rasta_connection_tb 
+//           WHERE "MasterStation_Id" = $1 OR "StationId1" = $1 OR "StationId2" = $1`,
+//           [stationPrimaryId]
+//         );
+//         await client.query(
+//           `DELETE FROM config_mapping_io_aspect_name 
+//           WHERE "Station_id" = $1`,
+//           [stationPrimaryId]
+//         );
+//       }
+// */
+
+
+//       // --- Delete the node itself ---
+//       const deleteResult = await client.query(
+//         `DELETE FROM hierarchical_items WHERE id = $1`,
+//         [nodeId]
+//       );
+//       if (deleteResult.rowCount === 0) {
+//         await client.query("ROLLBACK");
+//         return res.status(404).json({ error: "Node not found or already deleted" });
+//       }
+
+//       await client.query("COMMIT");
+
+//       io.emit("nodeDeleted", { nodeId });
+
+//       // --- Log activity ---
+//     await new Promise((resolve, reject) => {
+//   logUserActivity(pool)((req) => ({
+//     action: forceDelete ? "FORCE_DELETE_NODE" : "DELETE_NODE",
+//     details: JSON.stringify({
+//       node_id: nodeId,
+//       node_name: nodeName,
+//       node_type: node.type,
+//       ip_address: node.ip_address || null,
+//       deleted_by: req.user?.username,
+//       force_delete: forceDelete,
+//       ipAddress: req.ip || req.connection?.remoteAddress,
+//       user_id: req.user?.id || req.user?.userId,
+//       username: req.user?.username,
+//     }),
+//   }))(req, res, (err) => {
+//     if (err) {
+//       logger.error(`Logging failed for DELETE_NODE: ${err.message}`);
+//       reject(err);
+//     } else {
+//       resolve();
+//     }
+//   });
+// });
+
+//       // --- Broadcast updated alarms including ForcePickup ---
+//       await Promise.all([
+//         broadcastAlarms("optical"),
+//         broadcastAlarms("rasta"),
+//         broadcastAlarms("io"),
+//         broadcastAlarms("slotstatus"),
+//         broadcastAlarms("health"),
+//         broadcastAlarms("forcepickup"),
+//       ]);
+
+//       return res.status(204).send();
+//     } catch (err) {
+//       if (client) await client.query("ROLLBACK");
+//       if (err.code === "23503") {
+//         return res.status(409).json({ error: "Cannot delete node due to dependent records" });
+//       } else {
+//         logger.error(`Error deleting node: ${err.message}`);
+//         return res.status(500).json({
+//           error: "Server error while processing deletion",
+//           details: err.message,
+//         });
+//       }
+//     } finally {
+//       if (client) client.release();
+//     }
+//   });
+
+
+  router.get("/api/locations", authenticateToken, async (req, res) => {
+    res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    try {
+      const rows = await dbAllAsync(
+        "SELECT id, name FROM hierarchical_items WHERE type = $1",
+        ["location"]
+      );
+      res.json(rows);
+    } catch (err) {
+      logger.error(`Error fetching locations: ${err.message}`);
+      res.status(500).json({ error: "Failed to fetch locations" });
+    }
+  });
+
+  router.post("/api/locations", authenticateToken, authorizePrivilege("HP"), async (req, res) => {
+    const { name, type, parent_id } = req.body;
+
+    if (!name || !type) {
+      return res.status(400).json({ error: "Name and type are required" });
+    }
+
+    if (type !== 'location') {
+      return res.status(400).json({ error: "Type must be 'location'" });
+    }
+
+    try {
+      await withTransaction(async (client) => {
+        const existing = await dbGetAsync(
+          "SELECT id, name FROM hierarchical_items WHERE name = $1 AND type IN ('location') AND parent_id = $2",
+          [name, parent_id || null]
+        );
+
+        if (existing) {
+          throw new Error(`A ${type} with this name already exists under the same parent`);
+        }
+
+        const insertQuery = `
+          INSERT INTO hierarchical_items (name, type, parent_id)
+          VALUES ($1, $2, $3)
+          RETURNING *
+        `;
+        const values = [name, type, parent_id || null];
+
+        const newLocation = (await client.query(insertQuery, values)).rows[0];
+
+        // Log the activity
+        await logUserActivity(pool)((req) => ({
+          action: "CREATE_LOCATION",
+          details: {
+            name,
+            type,
+            parent_id: parent_id || null,
+            ipAddress: req.ip || req.connection.remoteAddress,
+            user_id: req.user?.id,
+            username: req.user?.username,
+            timestamp: getIstTimestamp(),
+          },
+        }))(req, null, (err) => {
+          if (err) {
+            logger.error(`Logging failed for CREATE_LOCATION: ${err.message}`);
+          }
+      });
+
+        io.emit("nodeCreated", newLocation);
+        res.status(201).json(newLocation);
+      });
+    } catch (err) {
+      logger.error(`Error creating location: ${err.message}`);
+      res.status(500).json({ error: "Failed to create location", details: err.message });
+    }
+  });
+
+  router.get("/api/alarm-log", authenticateToken, async (req, res) => {
+  const { startDate, endDate, node_name, device_model, alarmType, timeAggregation } = req.query;
+
+  // Values that exist in the Category column
+  const allowedTypes = ["Optical", "Ethernet", "E1"];
+
+  if (!alarmType || !allowedTypes.includes(alarmType)) {
+    return res.status(400).json({
+      error: `Invalid or missing alarmType. Allowed: ${allowedTypes.join(", ")}`,
+    });
+  }
+
+  const validAggregations = ["daily", "weekly", "monthly", "custom"];
+  if (!timeAggregation || !validAggregations.includes(timeAggregation)) {
+    return res.status(400).json({ error: "Invalid or missing timeAggregation parameter" });
+  }
+
+  if (!startDate || !endDate) {
+    return res.status(400).json({ error: "startDate and endDate are required" });
+  }
+
+  const diffDays = (new Date(endDate) - new Date(startDate)) / (1000 * 60 * 60 * 24);
+  if (timeAggregation === "custom" && diffDays > 31) {
+    return res.status(400).json({ error: "Custom date range cannot exceed 31 days" });
+  }
+
+  let client;
+  let query; // declare outside so we can log it on error
+
+  try {
+    client = await pool.connect();
+
+    // FirstReportTime is already timestamp → no cast needed
+    let groupByClause = "";
+    if (timeAggregation === "daily") {
+      groupByClause = `TO_CHAR("FirstReportTime", 'HH24:00')`;
+    } else if (timeAggregation === "weekly" || timeAggregation === "custom") {
+      groupByClause = `TO_CHAR("FirstReportTime", 'YYYY-MM-DD')`;
+    } else if (timeAggregation === "monthly") {
+      groupByClause = `TO_CHAR("FirstReportTime", 'DD')`;
+    }
+
+    const statusUp = ["up"];
+    const statusDown = ["down"];
+
+    query = `
+      SELECT 
+        ${groupByClause} AS time_period,
+        SUM(CASE WHEN LOWER(TRIM("Status")) IN (${statusUp.map((_, i) => `$${i + 1}`).join(", ")}) THEN 1 ELSE 0 END) AS up_count,
+        SUM(CASE WHEN LOWER(TRIM("Status")) IN (${statusDown.map((_, i) => `$${statusUp.length + i + 1}`).join(", ")}) THEN 1 ELSE 0 END) AS down_count
+      FROM unified_alarm_tb
+    `;
+
+    const params = [];
+    const conditions = [];
+
+    // Filter by Category (this is the correct column)
+    conditions.push(`"Category" = $${statusUp.length + statusDown.length + 1}`);
+    params.push(alarmType);
+
+    // Date range
+    conditions.push(
+      `"FirstReportTime" BETWEEN $${statusUp.length + statusDown.length + 2} AND $${statusUp.length + statusDown.length + 3}`
+    );
+    params.push(startDate, endDate);
+
+    // Optional node filter
+    if (node_name && node_name !== "All Nodes") {
+      conditions.push(`"IPAddress" = $${statusUp.length + statusDown.length + conditions.length + 1}`);
+      params.push(node_name);
+    }
+
+    // Optional DeviceType filter
+    if (device_model && device_model !== "All") {
+      conditions.push(`"DeviceType" = $${statusUp.length + statusDown.length + conditions.length + 1}`);
+      params.push(device_model);
+    }
+
+    if (conditions.length > 0) {
+      query += " WHERE " + conditions.join(" AND ");
+    }
+
+    query += ` GROUP BY ${groupByClause} ORDER BY MIN("FirstReportTime") ASC`;
+
+    // Prepend status values for the placeholders
+    const statusParams = [...statusUp, ...statusDown];
+    params.unshift(...statusParams);
+
+    const result = await client.query(query, params);
+    const rows = result.rows;
+
+    // ---------- Format response (same shape as before) ----------
+    let labels = [];
+    let upData = [];
+    let downData = [];
+
+    if (timeAggregation === "daily") {
+      labels = Array.from({ length: 24 }, (_, i) => `${String(i).padStart(2, "0")}:00`);
+      const dataMap = {};
+      rows.forEach((row) => {
+        dataMap[row.time_period] = {
+          up: parseInt(row.up_count, 10) || 0,
+          down: parseInt(row.down_count, 10) || 0,
+        };
+      });
+      labels.forEach((label) => {
+        const data = dataMap[label] || { up: 0, down: 0 };
+        upData.push(data.up);
+        downData.push(data.down);
+      });
+    } else if (timeAggregation === "weekly" || timeAggregation === "custom") {
+      labels = rows.map((row) => row.time_period);
+      upData = rows.map((row) => parseInt(row.up_count, 10) || 0);
+      downData = rows.map((row) => parseInt(row.down_count, 10) || 0);
+    } else if (timeAggregation === "monthly") {
+      labels = Array.from({ length: 31 }, (_, i) => `${i + 1}`);
+      const dataMap = {};
+      rows.forEach((row) => {
+        dataMap[row.time_period] = {
+          up: parseInt(row.up_count, 10) || 0,
+          down: parseInt(row.down_count, 10) || 0,
+        };
+      });
+      labels.forEach((label) => {
+        const data = dataMap[label] || { up: 0, down: 0 };
+        upData.push(data.up);
+        downData.push(data.down);
+      });
+    }
+
+    res.json({
+      labels,
+      datasets: [
+        {
+          label: "Up Alarms",
+          data: upData,
+          backgroundColor: "#5CB338",
+          hoverBackgroundColor: "#3E8E41",
+          borderWidth: 1,
+          borderColor: "#fff",
+        },
+        {
+          label: "Down Alarms",
+          data: downData,
+          backgroundColor: "#E52020",
+          hoverBackgroundColor: "#B91C1C",
+          borderWidth: 1,
+          borderColor: "#fff",
+        },
+      ],
+    });
+  } catch (err) {
+    console.error("=== FULL ERROR ===");
+    console.error(err);
+    console.error("Message:", err.message);
+    if (query) console.error("Query that failed:", query);
+
+    logger.error(`Error fetching aggregated alarms from unified_alarm_tb: ${err.message}`);
+    res.status(500).json({
+      error: "Failed to fetch aggregated alarms from unified_alarm_tb",
+      details: err.message,
+    });
+  } finally {
+    if (client) client.release();
+  }
+});
+
+  
+  // router.get("/api/alarm-log", authenticateToken, async (req, res) => {
+  //   const { status, startDate, endDate, node_name, device_model, alarmType, timeAggregation } = req.query;
+
+  //   // Map alarmType to the corresponding table
+  //   const tableMap = {
+  //     optical: 'optical_alarm_tb',
+  //     rasta: 'rasta_alarm_tb',
+  //     io: 'alarm_tb',
+  //     slot: 'slotstatus_tb',
+  //     icmp: 'status_tb',
+  //     forcepickup: 'forcepickup_alarm_tb',
+
+  //   };
+    
+
+  //   // Validate alarmType
+  //   if (!alarmType || !tableMap[alarmType]) {
+  //     return res.status(400).json({ error: 'Invalid or missing alarmType parameter' });
+  //   }
+
+  //   const table = tableMap[alarmType];
+
+  //   // Validate timeAggregation
+  //   const validAggregations = ['daily', 'weekly', 'monthly', 'custom'];
+  //   if (!timeAggregation || !validAggregations.includes(timeAggregation)) {
+  //     return res.status(400).json({ error: 'Invalid or missing timeAggregation parameter' });
+  //   }
+
+  //   // Validate date parameters
+  //   if (!startDate || !endDate) {
+  //     return res.status(400).json({ error: 'startDate and endDate are required' });
+  //   }
+
+  //   // Enforce 31-day limit for custom range
+  //   const diffDays = (new Date(endDate) - new Date(startDate)) / (1000 * 60 * 60 * 24);
+  //   if (timeAggregation === 'custom' && diffDays > 31) {
+  //     return res.status(400).json({ error: 'Custom date range cannot exceed 31 days' });
+  //   }
+
+  //   let client;
+  //   try {
+  //     // Connect to PostgreSQL
+  //     client = await pool.connect();
+
+  //     // Build the SQL query for aggregated counts
+  //     let query;
+  //     const params = [];
+  //     let groupByClause = '';
+
+  //     // Adjust GROUP BY based on timeAggregation for PostgreSQL
+  //     if (timeAggregation === 'daily') {
+  //       groupByClause = `TO_CHAR("FirstReportTime", 'HH24:00')`;
+  //     } else if (timeAggregation === 'weekly' || timeAggregation === 'custom') {
+  //       groupByClause = `TO_CHAR("FirstReportTime", 'YYYY-MM-DD')`;
+  //     } else if (timeAggregation === 'monthly') {
+  //       groupByClause = `TO_CHAR("FirstReportTime", 'DD')`;
+  //     }
+
+  //     // Handle status values
+  //     let statusUp = [];
+  //     let statusDown = [];
+
+  //     if (alarmType === 'io') {
+  //       statusUp = ['up', 'on'];
+  //       statusDown = ['down', 'off'];
+  //     } else if (alarmType === 'slot') {
+  //       statusUp = ['pass'];
+  //       statusDown = ['fail'];
+  //     } else if (alarmType === 'icmp') {
+  //       statusUp = ['alive'];
+  //       statusDown = ['unreachable'];
+  //     } else if (alarmType === 'forcepickup') {
+  //       statusUp = ['on'];
+  //       statusDown = ['off'];
+  //     } else {
+  //       statusUp = ['up'];
+  //       statusDown = ['down'];
+  //     }
+
+  //     // Build the query with PostgreSQL placeholders
+  //     query = `
+  //       SELECT 
+  //         ${groupByClause} AS time_period,
+  //         SUM(CASE WHEN LOWER(TRIM("Status")) IN (${statusUp.map((_, i) => `$${i + 1}`).join(', ')}) THEN 1 ELSE 0 END) AS up_count,
+  //         SUM(CASE WHEN LOWER(TRIM("Status")) IN (${statusDown.map((_, i) => `$${statusUp.length + i + 1}`).join(', ')}) THEN 1 ELSE 0 END) AS down_count
+  //       FROM ${table}
+  //     `;
+
+  //     let conditions = [];
+  //     if (startDate && endDate) {
+  //       conditions.push(`"FirstReportTime" BETWEEN $${statusUp.length + statusDown.length + 1} AND $${statusUp.length + statusDown.length + 2}`);
+  //       params.push(startDate, endDate);
+  //     }
+  //     if (node_name && node_name !== "All Nodes") {
+  //       conditions.push(`"IPAddress" = $${statusUp.length + statusDown.length + conditions.length + 1}`);
+  //       params.push(node_name);
+  //     }
+
+  //     if (conditions.length > 0) {
+  //       query += " WHERE " + conditions.join(" AND ");
+  //     }
+
+  //     query += ` GROUP BY ${groupByClause} ORDER BY MIN("FirstReportTime") ASC`;
+
+  //     // Add status values to params
+  //     const statusParams = [...statusUp, ...statusDown];
+  //     params.unshift(...statusParams);
+
+  //     // Execute the query
+  //     const result = await client.query(query, params);
+  //     const rows = result.rows;
+
+  //     // Format the response to include labels and counts
+  //     let labels = [];
+  //     let upData = [];
+  //     let downData = [];
+
+  //     if (timeAggregation === 'daily') {
+  //       // Generate 24-hour labels
+  //       labels = Array.from({ length: 24 }, (_, i) => `${String(i).padStart(2, '0')}:00`);
+  //       const dataMap = {};
+  //       rows.forEach(row => {
+  //         dataMap[row.time_period] = { up: parseInt(row.up_count, 10), down: parseInt(row.down_count, 10) };
+  //       });
+  //       labels.forEach(label => {
+  //         const data = dataMap[label] || { up: 0, down: 0 };
+  //         upData.push(data.up);
+  //         downData.push(data.down);
+  //       });
+  //     } else if (timeAggregation === 'weekly' || timeAggregation === 'custom') {
+  //       labels = rows.map(row => row.time_period);
+  //       upData = rows.map(row => parseInt(row.up_count, 10));
+  //       downData = rows.map(row => parseInt(row.down_count, 10));
+  //     } else if (timeAggregation === 'monthly') {
+  //       // Generate labels for days of the month (1 to 31)
+  //       labels = Array.from({ length: 31 }, (_, i) => `${i + 1}`);
+  //       const dataMap = {};
+  //       rows.forEach(row => {
+  //         dataMap[row.time_period] = { up: parseInt(row.up_count, 10), down: parseInt(row.down_count, 10) };
+  //       });
+  //       labels.forEach(label => {
+  //         const data = dataMap[label] || { up: 0, down: 0 };
+  //         upData.push(data.up);
+  //         downData.push(data.down);
+  //       });
+  //     }
+
+  //     res.json({
+  //       labels,
+  //       datasets: [
+  //         {
+  //           label: 'Up Alarms',
+  //           data: upData,
+  //           backgroundColor: '#5CB338',
+  //           hoverBackgroundColor: '#3E8E41',
+  //           borderWidth: 1,
+  //           borderColor: '#fff',
+  //         },
+  //         {
+  //           label: 'Down Alarms',
+  //           data: downData,
+  //           backgroundColor: '#E52020',
+  //           hoverBackgroundColor: '#B91C1C',
+  //           borderWidth: 1,
+  //           borderColor: '#fff',
+  //         },
+  //       ],
+  //     });
+  //   } catch (err) {
+  //     logger.error(`Error fetching aggregated alarms from ${table}: ${err.message}`);
+  //     res.status(500).json({ error: `Failed to fetch aggregated alarms from ${table}` });
+  //   } finally {
+  //     if (client) client.release();
+  //   }
+  // });
+
+  router.get("/api/hierarchical-data/:id", authenticateToken, async (req, res) => {  
+    const nodeId = req.params.id;
+    res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");   
+    try {
+      const row = await dbGetAsync("SELECT * FROM hierarchical_items WHERE id = $1", [nodeId]);
+      if (!row) {
+        return res.status(404).json({ error: `Node with ID ${nodeId} not found` });
+      }
+      res.json(row);
+    } catch (err) {
+      logger.error(`Error fetching node with ID ${nodeId}: ${err.message}`);
+      res.status(500).json({ error: "Failed to fetch node" });
+    }
+  });
+
+  router.get("/api/hierarchical-data/check-mapped-clients/:stationPrimaryId", authenticateToken, async (req, res) => {
+    const stationPrimaryId = req.params.stationPrimaryId;
+
+    if (!stationPrimaryId) {
+      return res.status(400).json({ error: "Station Primary ID is required" });
+    }
+
+    try {
+      const mappedClients = await dbAllAsync(
+        "SELECT id, name FROM hierarchical_items WHERE (mapped_to_node_id = $1 OR mapped_to_standby_id = $2)",
+        [stationPrimaryId, stationPrimaryId]
+      );
+
+      if (mappedClients.length > 0) {
+        const clientNames = mappedClients.map(client => client.name).join(', ');
+        return res.status(200).json({
+          hasMappedClients: true,
+          clientNames,
+        });
+      }
+
+      return res.status(200).json({
+        hasMappedClients: false,
+        clientNames: '',
+      });
+    } catch (err) {
+      logger.error(`Error checking mapped clients for stationPrimaryId ${stationPrimaryId}: ${err.message}`);
+      return res.status(500).json({ error: "Server error while checking mapped clients", details: err.message });
+    }
+  });
+  
+//     router.get('/api/archivednodeNames', authenticateToken, async (req, res) => {
+//       try {
+
+//          const query = `
+//         SELECT DISTINCT "Name" FROM unified_alarm_tb_archive WHERE "Name" IS NOT NULL
+//           ORDER BY "Name"
+//         `;
+//         console.log("query..", query);
+//         const nodeNames = await dbAllAsync(query, []);        
+//         res.status(200).json(nodeNames.map(row => row.SourceName));
+//  console.log("nodeNames..", nodeNames);
+//       } catch (error) {
+//         logger.error(`Error fetching node names: ${error.message}`);
+//         res.status(500).json({ message: 'Failed to fetch node names' });
+//       }
+//     });
+
+    router.get('/api/archivednodeNames', authenticateToken, async (req, res) => {
+      try {
+        const query = `
+          SELECT DISTINCT 
+            "Name",
+            "DeviceType" AS device_model
+          FROM unified_alarm_tb_archive 
+          WHERE "Name" IS NOT NULL
+          ORDER BY "Name"
+        `;
+
+        //console.log("query..", query);
+
+        const rows = await dbAllAsync(query, []);
+
+        // Return array of objects so frontend can show model + use it for category dropdown
+        const result = rows.map(row => ({
+          name: row.Name,
+          device_model: (row.device_model || '').toString().trim().toLowerCase()
+        }));
+
+        console.log("nodeNames..", result);
+
+        res.status(200).json(result);
+
+      } catch (error) {
+        logger.error(`Error fetching archived node names: ${error.message}`);
+        res.status(500).json({ message: 'Failed to fetch node names' });
+      }
+    });
+
+    router.get('/api/alarms/ethernet', authenticateToken, async (req, res) => {
+    const  category  = "io" ; //req.params;
+    const { page = 1, limit = 1000 } = req.query;
+    console.log("eth...........");
+    try {
+    const alarmData = await fetchCategorizedAlarms(category, parseInt(limit), parseInt(page));
+    res.status(200).json(alarmData);
+    } catch (error) {
+    logger.error(`Error fetching ${category} alarms: ${error.message}`);
+    res.status(500).json({ message: 'Failed to fetch alarms', error: error.message });
+    }
+    });
+
+    // async function fetchCategorizedAlarms(category, limit = 1000, page = 1) {
+    // const offset = (page - 1) * limit;   
+    // const tableMap = {
+    //   optical: 'optical_alarm_tb',
+    //   rasta: 'rasta_alarm_tb',
+    //   io: 'alarm_tb',
+    //   slotstatus: 'slotstatus_tb',
+    //   health: 'status_tb',
+    //   forcepickup: 'forcepickup_alarm_tb',
+    // };
+
+    // if (!tableMap[category]) {
+    //   throw new Error(`Invalid category: ${category}`);
+    // }
+
+    // const tableName = tableMap[category];
+
+    // const query = `
+    //   SELECT
+    //     "id",
+    //     "AlarmID",
+    //     "AlarmLevel",
+    //     "AlarmName",
+    //     "FirstReportTime",
+    //     "LastReportTime",
+    //     "SourceName",
+    //     "Location",
+    //     "Stn_Location_from",
+    //     "Stn_Location_to",
+    //     "IPAddress",
+    //     "DeviceType",
+    //     "AlarmStatus",
+    //     "OperationStatus",
+    //     "time_duration"
+    //   FROM ${tableName}
+    //   ORDER BY id ASC 
+    // `;
+
+    // const countQuery = `
+    //   SELECT COUNT(*) AS total
+    //   FROM ${tableName}
+    // `;
+    // //console.log(tableName);
+    // //  ORDER BY "FirstReportTime" DESC
+    // //   LIMIT $1 OFFSET $2
+    // const client = await pool.connect();
+    // try {
+
+    //   const countResult = await client.query(countQuery);
+    //   const alarmsResult = await client.query(query); //, [limit, offset]);
+
+    //   const totalAlarms = Number(countResult.rows[0].total);
+
+    // // //   // 🔹 PRINT RAW ALARM DATA FROM DB
+    // // console.log("Alarm rows from DB:", alarmsResult.rows);
+
+    // // // 🔹 OPTIONAL: print each alarm nicely
+    // // alarmsResult.rows.forEach((alarm, index) => {
+    // //   console.log(`Alarm ${index + 1}:`, alarm);
+    // // });
+
+    // //  console.log("test");
+    //   return {
+    //     alarms: alarmsResult.rows.map(alarm => ({
+    //       id: alarm.id,
+    //       node_name: alarm.SourceName || 'Unknown',
+    //       model: alarm.DeviceType || 'Unknown',
+    //       port: alarm.AlarmID || 'Unknown',
+    //       port_status: alarm.AlarmName || 'Unknown',
+    //       connected_to: alarm.Stn_Location_to || 'Unknown',
+    //       nw_ring: alarm.Location || 'Unknown',
+    //       ip_address: alarm.IPAddress || 'Unknown',
+    //       alarm_generated_time: alarm.FirstReportTime,
+    //       alarm_closed_time: alarm.LastReportTime,
+    //       alarm_duration_time: alarm.time_duration,
+    //     })),      
+    //     total: totalAlarms,
+    //     //page,
+    //     //pages: Math.ceil(totalAlarms / limit),
+    //   };
+
+    //   console.log("test.........done");
+    // } finally {
+    //   client.release();
+    // }
+
+
+      
+    // }
+
+//async function fetchCategorizedAlarms(limit = 1000, page = 1) {
+    async function fetchCategorizedAlarms(category, limit = 1000, page = 1) {
+      const offset = (page - 1) * limit;
+
+      const query = `
+        SELECT
+          "id",
+          "Name",
+          "DeviceType",
+
+          "IPAddress",
+          "Category",
+          "AlarmID",
+          "Status",
+          "FirstReportTime"
+        FROM unified_alarm_tb
+        ORDER BY id ASC
+        LIMIT $1 OFFSET $2
+      `;
+
+      const countQuery = `
+        SELECT COUNT(*) AS total
+        FROM unified_alarm_tb
+      `;
+
+      const client = await pool.connect();
+
+
+      try {
+        const [countResult, alarmsResult] = await Promise.all([
+          client.query(countQuery),
+          client.query(query, [limit, offset]),
+        ]);
+       // console.log("alarmsResult",alarmsResult)
+      
+        return {
+          alarms: alarmsResult.rows.map(alarm => ({
+            id: alarm.id,
+            node_name: alarm.Name || "Unknown",
+            model: alarm.DeviceType || "Unknown",
+          // nw_ring: alarm.Location || "Unknown",
+            ip_address: alarm.IPAddress || "Unknown",
+            category: alarm.Category || "Unknown",
+            port: alarm.AlarmID || "Unknown",
+            port_status: alarm.Status || "Unknown",
+            alarm_generated_time: alarm.FirstReportTime,
+          })),
+          total: Number(countResult.rows[0].total),
+        };
+      } finally {
+        client.release();
+      }
+    }
+
+    async function broadcastAlarms(category, limit = 1000, page = 1) {
+      try {
+        const alarmData = await fetchCategorizedAlarms(category, limit, page);
+        io.emit('categorizedAlarmDataUpdate', { category, data: alarmData });
+      } catch (error) {
+        logger.error(`Error broadcasting ${category} alarms: ${error.message}`);
+        io.emit('alarmError', { error: error.message });
+      }
+    }
+
+
+    // router.get('/api/alarmspage', authenticateToken, async (req, res) => {
+    // const { nodeName, fromDate, toDate, page = 1, pageSize = 100 } = req.query;
+
+    // try {
+    // // Validation
+    // if (fromDate && toDate && new Date(toDate) < new Date(fromDate)) {
+    //   return res.status(400).json({ message: 'toDate must be after fromDate' });
+    // }
+
+    // const pageNum = parseInt(page, 10);
+    // const pageSizeNum = parseInt(pageSize, 10);
+
+    // if (isNaN(pageNum) || pageNum < 1 || isNaN(pageSizeNum) || pageSizeNum < 1) {
+    //   return res.status(400).json({ message: 'Invalid page or pageSize' });
+    // }
+
+    // const tableName = 'alarm_tb';
+    // const client = await pool.connect();
+
+    // // Build WHERE clause dynamically
+    // let baseQuery = `FROM ${tableName} WHERE 1=1`;
+    // const params = [];
+    // let paramIndex = 1;
+
+    // if (nodeName) {
+    //   // Adjust column name if it's not "SourceName" — e.g. change to "name" if needed
+    //   baseQuery += ` AND "SourceName" = $${paramIndex++}`;
+    //   params.push(nodeName);
+    // }
+
+    // if (fromDate && toDate) {
+    //   baseQuery += ` AND "FirstReportTime" BETWEEN $${paramIndex++} AND $${paramIndex++}`;
+    //   params.push(fromDate, toDate);
+    // }
+
+
+    // // Main query - select the real columns from your table
+    // const query = `
+    //   SELECT
+    //     "id",
+    //     "AlarmID"         AS alarm_id,
+    //     "AlarmLevel"      AS alarm_level,
+    //     "AlarmName"       AS alarm_name,
+    //     "FirstReportTime" AS timestamp,
+    //     "SourceName"      AS node_name,
+    //     "Location"        AS location,
+    //     "IPAddress"       AS ip_address,
+    //     "DeviceType"      AS device_type,
+    //     "AlarmName"     AS status
+    //   ${baseQuery}
+    //   ORDER BY "FirstReportTime" DESC, "id" DESC
+    //   LIMIT $${paramIndex++} OFFSET $${paramIndex++}
+    // `;
+
+    // const countQuery = `
+    //   SELECT COUNT(*) as total
+    //   ${baseQuery}
+    // `;
+
+    // console.log("query..........");
+    // console.log(query);
+
+    // const queryParams = [...params, pageSizeNum, (pageNum - 1) * pageSizeNum];
+    // const countParams = [...params];
+
+    // const alarmsResult = await client.query(query, queryParams);
+    // const countResult = await client.query(countQuery, countParams);
+
+    // const totalAlarms = parseInt(countResult.rows[0].total, 10);
+    // const totalPages = Math.ceil(totalAlarms / pageSizeNum);
+
+    // // Format response
+    // const alarms = alarmsResult.rows.map(row => ({
+    //   id: row.id,
+    //   alarm_id: row.alarm_id,
+    //   alarm_level: row.alarm_level,
+    //   alarm_name: row.alarm_name,
+    //   timestamp: row.timestamp,
+    //   node_name: row.node_name || 'Unknown',
+    //   location: row.location || 'N/A',
+    //   ip_address: row.ip_address || 'N/A',
+    //   device_type: row.device_type || 'Unknown',
+    //   status: row.status,
+    // }));
+    // console.log("alarms..........");
+    // console.log(alarms);
+
+    // client.release();
+
+    // return res.status(200).json({
+    //   alarms,
+    //   total: totalAlarms,
+    //   page: pageNum,
+    //   pageSize: pageSizeNum,
+    //   totalPages,
+    // });
+
+    // } catch (error) {
+    // console.error('Error fetching alarms:', error);
+    // return res.status(500).json({ 
+    //   message: 'Failed to fetch alarms', 
+    //   error: error.message 
+    // });
+    // }
+    // });
+
+    router.get('/api/alarmspage', authenticateToken, async (req, res) => {
+      const { 
+        nodeName, 
+        fromDate, 
+        toDate, 
+        category,
+        page = 1, 
+        pageSize = 100 
+      } = req.query;
+
+      try {
+        // Validation
+        if (fromDate && toDate && new Date(toDate) < new Date(fromDate)) {
+          return res.status(400).json({ message: 'toDate must be after fromDate' });
+        }
+
+        const pageNum = parseInt(page, 10);
+        const pageSizeNum = parseInt(pageSize, 10);
+
+        if (isNaN(pageNum) || pageNum < 1 || isNaN(pageSizeNum) || pageSizeNum < 1) {
+          return res.status(400).json({ message: 'Invalid page or pageSize' });
+        }
+
+        const tableName = 'unified_alarm_tb';
+        const client = await pool.connect();
+
+        // Build WHERE clause
+        let baseQuery = `FROM ${tableName} WHERE 1=1`;
+        const params = [];
+        let paramIndex = 1;
+
+        // Node filter
+        if (nodeName) {
+          baseQuery += ` AND "Name" = $${paramIndex++}`;
+          params.push(nodeName);
+        }
+
+        // Category filter
+        if (category) {
+          baseQuery += ` AND "Category" ILIKE $${paramIndex++}`;
+          params.push(category);
+        }
+
+        // Date range filter
+        if (fromDate && toDate) {
+          baseQuery += ` AND "FirstReportTime" BETWEEN $${paramIndex++} AND $${paramIndex++}`;
+          params.push(fromDate, toDate);
+        }
+
+        // Main SELECT
+        const query = `
+          SELECT
+            "id",
+            "Name"            AS node_name,
+            "IPAddress"       AS ip_address,
+            "DeviceType"      AS model,
+            "DeviceType"      AS device_type,
+            "AlarmID"         AS alarm_id,
+            "Status"          AS status,
+            "Category"        AS category,
+            "FirstReportTime" AS timestamp
+          ${baseQuery}
+          ORDER BY "FirstReportTime" DESC, "id" DESC
+          LIMIT $${paramIndex++} OFFSET $${paramIndex++}
+        `;
+
+        const countQuery = `
+          SELECT COUNT(*) as total
+          ${baseQuery}
+        `;
+
+        const queryParams = [...params, pageSizeNum, (pageNum - 1) * pageSizeNum];
+        const countParams = [...params];
+
+        const alarmsResult = await client.query(query, queryParams);
+        const countResult = await client.query(countQuery, countParams);
+
+        const totalAlarms = parseInt(countResult.rows[0].total, 10);
+        const totalPages = Math.ceil(totalAlarms / pageSizeNum);
+
+        // Format for frontend
+        const alarms = alarmsResult.rows.map(row => ({
+          id: row.id,
+          node_name: row.node_name || 'Unknown',
+          ip_address: row.ip_address || 'N/A',
+          model: row.model || 'Unknown',
+          device_type: row.device_type || 'Unknown',
+          alarm_id: row.alarm_id || 'N/A',
+          status: row.status || 'N/A',
+          category: row.category || 'N/A',
+          timestamp: row.timestamp,
+        }));
+
+        client.release();
+
+        return res.status(200).json({
+          alarms,
+          total: totalAlarms,
+          page: pageNum,
+          pageSize: pageSizeNum,
+          totalPages,
+        });
+
+      } catch (error) {
+        console.error('Error fetching alarms:', error);
+        return res.status(500).json({ 
+          message: 'Failed to fetch alarms', 
+          error: error.message 
+        });
+      }
+    });
+
+
+    router.get('/api/alarms/export', authenticateToken, async (req, res) => {
+    const { nodeName, category, fromDate, toDate, proceed = 'false' } = req.query;
+
+    const MAX_ALARM_LIMIT = 10000;
+    const MAX_MONTHS = 3;
+
+    const clientIp = req.ip || req.connection.remoteAddress || 'unknown';
+    let client;
+
+    try {
+      client = await pool.connect();
+
+      // ------------------ VALIDATE DATE RANGE ------------------
+      if (fromDate && toDate) {
+        const from = new Date(fromDate);
+        const to = new Date(toDate);
+
+        if (to < from) {
+          return res.status(400).json({ message: 'toDate must be after fromDate' });
+        }
+
+        const threeMonthsAgo = new Date(to);
+        threeMonthsAgo.setMonth(threeMonthsAgo.getMonth() - MAX_MONTHS);
+        if (from < threeMonthsAgo) {
+          return res.status(400).json({
+            message: `Export Date range cannot exceed ${MAX_MONTHS} months (90 Days).`,
+          });
+        }
+      }
+
+      // ------------------ BUILD WHERE CLAUSE ------------------
+      let whereClause = ` WHERE 1=1`;
+      const params = [];
+      let paramIndex = 1;
+
+      if (nodeName) {
+        whereClause += ` AND "Name" = $${paramIndex++}`;
+        params.push(nodeName);
+      }
+
+      if (category) {
+        whereClause += ` AND "Category" ILIKE $${paramIndex++}`;
+        params.push(category);
+      }
+
+      if (fromDate && toDate) {
+        whereClause += ` AND "FirstReportTime" BETWEEN $${paramIndex++} AND $${paramIndex++}`;
+        params.push(fromDate, toDate);
+      }
+
+      // ------------------ COUNT TOTAL ------------------
+      const countQuery = `SELECT COUNT(*) AS count FROM unified_alarm_tb ${whereClause}`;
+      const countRes = await client.query(countQuery, params);
+      const alarmCount = parseInt(countRes.rows[0].count, 10);
+
+      if (alarmCount > MAX_ALARM_LIMIT && proceed !== 'true') {
+        return res.status(400).json({
+          message: `Export exceeds the maximum limit of ${MAX_ALARM_LIMIT} alarms.`,
+          totalCount: alarmCount,
+          limitExceeded: true,
+        });
+      }
+
+      // ------------------ FETCH DATA ------------------
+      let query = `
+        SELECT
+          "id",
+          "Name"            AS node_name,
+          "DeviceType"      AS model,
+          "DeviceType"      AS device_type,
+          "IPAddress"       AS ip_address,
+          "Category"        AS category,
+          "AlarmID"         AS alarm_id,
+          "Status"          AS status,
+          "FirstReportTime" AS timestamp
+        FROM unified_alarm_tb
+        ${whereClause}
+        ORDER BY "FirstReportTime" DESC, "id" DESC
+      `;
+
+      if (proceed === 'true') {
+        query += ` LIMIT ${MAX_ALARM_LIMIT}`;
+      }
+
+      const alarmsResult = await client.query(query, params);
+
+      const allAlarms = alarmsResult.rows.map((row) => ({
+        id: row.id,
+        node_name: row.node_name || 'Unknown',
+        model: row.model || 'Unknown',
+        device_type: row.device_type || 'Unknown',
+        ip_address: row.ip_address || 'N/A',
+        category: row.category || 'N/A',
+        alarm_id: row.alarm_id || 'N/A',
+        status: row.status || 'N/A',
+        timestamp: row.timestamp,
+      }));
+
+      // ------------------ LOG ACTIVITY ------------------
+      await logUserActivity(client)(() => ({
+        action: 'ALARM_EXPORT',
+        details: JSON.stringify({
+          table: 'unified_alarm_tb',
+          node_name: nodeName || 'All Nodes',
+          category: category || 'All',
+          from_date: fromDate || null,
+          to_date: toDate || null,
+          exported_count: allAlarms.length,
+          total_count: alarmCount,
+          client_ip: clientIp,
+          user_id: req.user?.id,
+          username: req.user?.username,
+          timestamp: new Date().toISOString(),
+        }),
+        username: req.user?.username,
+      }))(req, res, (err) => {
+        if (err) logger.error(`Failed to log ALARM_EXPORT: ${err.message}`);
+      });
+
+      // ------------------ SEND RESPONSE ------------------
+      res.status(200).json({
+        alarms: allAlarms,
+        totalCount: alarmCount,
+        exportedCount: allAlarms.length,
+      });
+
+    } catch (error) {
+      logger.error(`Error exporting alarms: ${error.message}`);
+      res.status(500).json({
+        message: 'Failed to export alarms',
+        error: error.message,
+      });
+    } finally {
+      if (client) client.release();
+    }
+    });
+    // router.get('/api/alarms/:category/export', authenticateToken, async (req, res) => {
+    //   const { category } = req.params;
+    //   const { nodeName, fromDate, toDate, proceed = 'false' } = req.query;
+
+    //   const MAX_ALARM_LIMIT = 10000;
+    //   const MAX_MONTHS = 3;
+
+    //   const tableMap = {
+    //     optical: 'optical_alarm_tb',
+    //     rasta: 'rasta_alarm_tb',
+    //     io: 'alarm_tb',
+    //     slotstatus: 'slotstatus_tb',
+    //     health: 'status_tb',
+    //     forcepickup: 'forcepickup_alarm_tb',
+    //     all: 'all',
+    //   };
+
+    //   if (!tableMap[category]) {
+    //     logger.error(`Invalid category: ${category}`);
+    //     return res.status(400).json({ message: 'Invalid category' });
+    //   }
+
+    //   const clientIp = req.ip || req.connection.remoteAddress || 'unknown';
+    //   let client;
+
+    //   try {
+    //     client = await pool.connect();
+
+    //     // ------------------ VALIDATE DATE RANGE ------------------
+    //     if (fromDate && toDate) {
+    //       const from = new Date(fromDate);
+    //       const to = new Date(toDate);
+
+    //       if (to < from) {
+    //         logger.error(`Invalid date range: fromDate=${fromDate}, toDate=${toDate}`);
+    //         return res.status(400).json({ message: 'toDate must be after fromDate' });
+    //       }
+
+    //       const threeMonthsAgo = new Date(to);
+    //       threeMonthsAgo.setMonth(threeMonthsAgo.getMonth() - MAX_MONTHS);
+    //       if (from < threeMonthsAgo) {
+    //         return res.status(400).json({
+    //           message: `Export Date range cannot exceed ${MAX_MONTHS} months (90 Days).`,
+    //         });
+    //       }
+    //     }
+
+    //     let allAlarms = [];
+    //     let alarmCount = 0;
+
+    //     // ------------------ EXPORT ALL CATEGORIES ------------------
+    //     if (category === 'all') {
+    //       const categories = ['optical', 'rasta', 'io', 'slotstatus', 'health', 'forcepickup'];
+    //       const categoryDisplayMap = {
+    //         optical: 'Optical',
+    //         rasta: 'Rasta',
+    //         io: 'IO',
+    //         slotstatus: 'Slot',
+    //         health: 'Health',
+    //         forcepickup: 'ForcePickup',
+    //       };
+
+    //       // Count total alarms across all tables
+    //       const countPromises = categories.map(async (cat) => {
+    //         let countQuery = `SELECT COUNT(*) AS count FROM ${tableMap[cat]} WHERE 1=1`;
+    //         const params = [];
+    //         let paramIndex = 1;
+
+    //         if (nodeName) {
+    //           countQuery += ` AND name = $${paramIndex++}`;
+    //           params.push(nodeName);
+    //         }
+    //         if (fromDate && toDate) {
+    //           countQuery += ` AND "FirstReportTime" BETWEEN $${paramIndex++} AND $${paramIndex++}`;
+    //           params.push(fromDate, toDate);
+    //         }
+
+    //         const countRes = await client.query(countQuery, params);
+    //         return parseInt(countRes.rows[0].count, 10);
+    //       });
+
+    //       const counts = await Promise.all(countPromises);
+    //       alarmCount = counts.reduce((sum, c) => sum + c, 0);
+
+    //       if (alarmCount > MAX_ALARM_LIMIT && proceed !== 'true') {
+    //         return res.status(400).json({
+    //           message: `Export exceeds the maximum limit of ${MAX_ALARM_LIMIT} alarms.`,
+    //           totalCount: alarmCount,
+    //           limitExceeded: true,
+    //         });
+    //       }
+
+    //       // Fetch alarms if within limit or user confirmed proceed
+    //       const results = await Promise.all(
+    //         categories.map(async (cat) => {
+    //           let query = `
+    //             SELECT 
+    //               "SNo" AS id, 
+    //               name AS node_name, 
+    //               type, 
+    //               "station_primary_id", 
+    //               "IPAddress" AS ip_address, 
+    //               "AlarmID" AS alarm_id, 
+    //               "Status" AS status, 
+    //               "FirstReportTime" AS timestamp
+    //             FROM ${tableMap[cat]}
+    //           `;
+    //           const params = [];
+    //           let paramIndex = 1;
+
+    //           if (nodeName) {
+    //             query += ` WHERE name = $${paramIndex++}`;
+    //             params.push(nodeName);
+    //           }
+    //           if (fromDate && toDate) {
+    //             query += params.length
+    //               ? ` AND "FirstReportTime" BETWEEN $${paramIndex++} AND $${paramIndex++}`
+    //               : ` WHERE "FirstReportTime" BETWEEN $${paramIndex++} AND $${paramIndex++}`;
+    //             params.push(fromDate, toDate);
+    //           }
+
+    //           if (proceed === 'true') {
+    //             query += ` LIMIT ${MAX_ALARM_LIMIT}`;
+    //           }
+
+    //           const alarmsResult = await client.query(query, params);
+    //           return alarmsResult.rows.map((alarm) => ({
+    //             id: alarm.id,
+    //             node_name: alarm.node_name || 'Unknown',
+    //             type: alarm.type || 'Unknown',
+    //             station_id: alarm.station_primary_id || 'N/A',
+    //             alarm_id: alarm.alarm_id,
+    //             timestamp: alarm.timestamp,
+    //             status: alarm.status || 'N/A',
+    //             ip_address: alarm.ip_address,
+    //             category: categoryDisplayMap[cat],
+    //           }));
+    //         })
+    //       );
+
+    //       allAlarms = results.flat().slice(0, MAX_ALARM_LIMIT);
+    //     }
+
+    //     // ------------------ EXPORT SINGLE CATEGORY ------------------
+    //     else {
+    //       // Count query first
+    //       let countQuery = `SELECT COUNT(*) AS count FROM ${tableMap[category]} WHERE 1=1`;
+    //       const countParams = [];
+    //       let countParamIndex = 1;
+
+    //       if (nodeName) {
+    //         countQuery += ` AND name = $${countParamIndex++}`;
+    //         countParams.push(nodeName);
+    //       }
+    //       if (fromDate && toDate) {
+    //         countQuery += ` AND "FirstReportTime" BETWEEN $${countParamIndex++} AND $${countParamIndex++}`;
+    //         countParams.push(fromDate, toDate);
+    //       }
+
+    //       const countRes = await client.query(countQuery, countParams);
+    //       alarmCount = parseInt(countRes.rows[0].count, 10);
+
+    //       if (alarmCount > MAX_ALARM_LIMIT && proceed !== 'true') {
+    //         return res.status(400).json({
+    //           message: `Export exceeds the maximum limit of ${MAX_ALARM_LIMIT} alarms.`,
+    //           totalCount: alarmCount,
+    //           limitExceeded: true,
+    //         });
+    //       }
+
+    //       // Fetch alarm data
+    //       let query = `
+    //         SELECT 
+    //           "SNo" AS id, 
+    //           name AS node_name, 
+    //           type, 
+    //           "station_primary_id", 
+    //           "IPAddress" AS ip_address, 
+    //           "AlarmID" AS alarm_id, 
+    //           "Status" AS status, 
+    //           "FirstReportTime" AS timestamp
+    //         FROM ${tableMap[category]}
+    //       `;
+    //       const params = [];
+    //       let paramIndex = 1;
+
+    //       if (nodeName) {
+    //         query += ` WHERE name = $${paramIndex++}`;
+    //         params.push(nodeName);
+    //       }
+    //       if (fromDate && toDate) {
+    //         query += params.length
+    //           ? ` AND "FirstReportTime" BETWEEN $${paramIndex++} AND $${paramIndex++}`
+    //           : ` WHERE "FirstReportTime" BETWEEN $${paramIndex++} AND $${paramIndex++}`;
+    //         params.push(fromDate, toDate);
+    //       }
+
+    //       if (proceed === 'true') {
+    //         query += ` LIMIT ${MAX_ALARM_LIMIT}`;
+    //       }
+
+    //       const alarmsResult = await client.query(query, params);
+    //       const displayName =
+    //         category === 'forcepickup'
+    //           ? 'ForcePickup'
+    //           : category === 'health'
+    //           ? 'Health'
+    //           : category.charAt(0).toUpperCase() + category.slice(1);
+
+    //       allAlarms = alarmsResult.rows.map((alarm) => ({
+    //         id: alarm.id,
+    //         node_name: alarm.node_name || 'Unknown',
+    //         type: alarm.type || 'Unknown',
+    //         station_id: alarm.station_primary_id || 'N/A',
+    //         alarm_id: alarm.alarm_id,
+    //         timestamp: alarm.timestamp,
+    //         status: alarm.status || 'N/A',
+    //         ip_address: alarm.ip_address,
+    //         category: displayName,
+    //       }));
+    //     }
+
+    //     // ------------------ LOG EXPORT ACTIVITY ------------------
+    //     await logUserActivity(client)(() => ({
+    //       action: 'ALARM_EXPORT',
+    //       details: JSON.stringify({
+    //         category:
+    //           category === 'all'
+    //             ? 'All'
+    //             : category === 'forcepickup'
+    //             ? 'ForcePickup'
+    //             : category.charAt(0).toUpperCase() + category.slice(1),
+    //         node_name: nodeName || 'All Nodes',
+    //         from_date: fromDate || null,
+    //         to_date: toDate || null,
+    //         exported_count: allAlarms.length,
+    //         total_count: alarmCount,
+    //         client_ip: clientIp,
+    //         user_id: req.user?.id,
+    //         username: req.user?.username,
+    //         timestamp: new Date().toISOString(),
+    //       }),
+    //       username: req.user?.username,
+    //     }))(req, res, (err) => {
+    //       if (err) logger.error(`Failed to log ALARM_EXPORT: ${err.message}`);
+    //     });
+
+    //     // ------------------ SEND RESPONSE ------------------
+    //     res.status(200).json({
+    //       alarms: allAlarms,
+    //       totalCount: alarmCount,
+    //       exportedCount: allAlarms.length,
+    //     });
+    //   } catch (error) {
+    //     logger.error(`Error exporting ${category} alarms: ${error.message}`);
+    //     res.status(500).json({ message: 'Failed to export alarms', error: error.message });
+    //   } finally {
+    //     if (client) client.release();
+    //   }
+    // });
+
+    // router.delete('/api/alarms', authenticateToken, authorizePrivilege('HP'), async (req, res) => {
+     
+    // const { nodeName, fromDate, toDate, userId, password } = req.body;
+
+    // const adminId = req.user.id;
+
+    // const client = await pool.connect();
+
+    // try {
+    //   // 1. Validate user credentials
+    //   const userResult = await client.query(
+    //     'SELECT id, password_hash FROM users WHERE "userId" = $1 AND is_active = TRUE',
+    //     [userId]
+    //   );
+
+    //   if (userResult.rowCount === 0) {
+    //     return res.status(401).json({ message: 'Invalid user ID' });
+    //   }
+
+    //   const user = userResult.rows[0];
+    //   const passwordMatch = await bcrypt.compare(password, user.password_hash);
+    //   if (!passwordMatch) {
+    //     return res.status(401).json({ message: 'Incorrect password' });
+    //   }
+
+    //   // 2. Validate date range
+    //   if (fromDate && toDate && new Date(toDate) < new Date(fromDate)) {
+    //     return res.status(400).json({ message: 'toDate must be after fromDate' });
+    //   }
+
+    //   // We only work with one table now
+    //   const srcTable    = 'alarm_tb';
+    //   const archiveTable = 'alarm_tb_archive';
+
+    //   // 3. Build dynamic WHERE clause
+    //   let whereClause = '';
+    //   const params = [];
+    //   let paramIndex = 1;
+
+    //   if (nodeName) {
+    //     whereClause += (whereClause ? ' AND' : ' WHERE') + ` "SourceName" = $${paramIndex++}`;
+    //     params.push(nodeName);
+    //   }
+
+    //   if (fromDate && toDate) {
+    //     whereClause +=
+    //       (whereClause ? ' AND' : ' WHERE') +
+    //       ` "FirstReportTime" BETWEEN $${paramIndex++} AND $${paramIndex++}`;
+    //     params.push(fromDate, toDate);
+    //   }
+
+    //   // 4. Count / fetch records that will be archived (for logging/response)
+    //   const countQuery = `SELECT COUNT(*) FROM ${srcTable} ${whereClause}`;
+    //     console.log("countQuery  ",countQuery);
+    //     console.log("params  ",params);
+    //   const countResult = await client.query(countQuery, params);
+    //   const recordsToMove = parseInt(countResult.rows[0].count, 10);
+
+
+      
+    //   let archivedCount = 0;
+    //   let deletedCount = 0;
+
+    //   if (recordsToMove > 0) {
+    //     // 5. Archive selected records
+    //     // const archiveQuery = `
+    //     //   INSERT INTO ${archiveTable} 
+    //     //     ("station_primary_id", name, type, "IPAddress", "AlarmID", "Status", "FirstReportTime", archived_at)
+    //     //   SELECT 
+    //     //     "station_primary_id", name, type, "IPAddress", "AlarmID", "Status", "FirstReportTime", $${paramIndex}
+    //     //   FROM ${srcTable}
+    //     //   ${whereClause}
+    //     // `;
+
+    //     //    -- current timestamp
+    //   const archiveQuery = `
+    // INSERT INTO alarm_tb_archive (
+    // "AlarmID","AlarmLevel","AlarmName","FirstReportTime","LastReportTime","SourceName","Location","Stn_Location_from","Stn_Location_to","IPAddress",
+    // "DeviceType","AlarmStatus","OperationStatus","time_duration",
+    // archived_at
+    // )
+    // SELECT
+    // "AlarmID","AlarmLevel","AlarmName","FirstReportTime","LastReportTime","SourceName","Location","Stn_Location_from","Stn_Location_to","IPAddress",
+    // "DeviceType","AlarmStatus","OperationStatus","time_duration",
+    // $${paramIndex}      
+    // FROM alarm_tb
+    // ${whereClause}
+    // `;
+    // console.log("archiveQuery..   ",archiveQuery);
+
+
+    //     const archiveParams = [...params, new Date().toISOString()];
+    //     await client.query(archiveQuery, archiveParams);
+    //     archivedCount = recordsToMove;
+    // console.log("archivedCount..   ",archivedCount);
+
+    //     // 6. Delete from source table
+    //     const deleteQuery = `DELETE FROM ${srcTable} ${whereClause}`;
+    //     const deleteResult = await client.query(deleteQuery, params);
+    //     deletedCount = deleteResult.rowCount;
+    //     console.log("deletedCount..   ",deletedCount);
+    //   }
+
+    //   // 7. Broadcast update (only for alarm_tb related alarms)
+    //   await broadcastAlarms('io');   // ← or remove if not needed, or use a generic 'alarms' event
+
+    //   // 8. Log user activity
+    //   await logUserActivity(client)(() => ({
+    //     action: 'ALARM_DELETE',
+    //     details: {
+    //       category: 'alarm_tb',           // or just 'alarms'
+    //       node_name: nodeName || 'All',
+    //       from_date: fromDate || null,
+    //       to_date: toDate || null,
+    //       archived_count: archivedCount,
+    //       deleted_count: deletedCount,
+    //       deleted_by: req.user.username,
+    //     },
+    //     username: req.user.username,
+    //   }))(req, res, () => {});
+
+    //   // 9. Success response
+    //   res.status(200).json({
+    //     message: `${archivedCount} alarms archived and ${deletedCount} alarms deleted successfully`,
+    //     deletedCount: deletedCount,
+    //   });
+    // } catch (error) {
+    //   logger.error(`Error archiving/deleting alarms: ${error.message}`);
+    //   res.status(500).json({
+    //     message: 'Failed to archive/delete alarms',
+    //     error: error.message,
+    //   });
+    // } finally {
+    //   client.release();
+    // }
+    // }
+    // );
+
+  router.delete('/api/alarms', authenticateToken, authorizePrivilege('HP'), async (req, res) => {
+    const { nodeName, category, fromDate, toDate, userId, password } = req.body;
+
+    const client = await pool.connect();
+
+    try {
+      // 1. Validate user credentials
+      const userResult = await client.query(
+        'SELECT id, password_hash FROM users WHERE "userId" = $1 AND is_active = TRUE',
+        [userId]
+      );
+
+      if (userResult.rowCount === 0) {
+        return res.status(401).json({ message: 'Invalid user ID' });
+      }
+
+      const user = userResult.rows[0];
+      const passwordMatch = await bcrypt.compare(password, user.password_hash);
+      if (!passwordMatch) {
+        return res.status(401).json({ message: 'Incorrect password' });
+      }
+
+      // 2. Validate date range
+      if (!fromDate || !toDate) {
+        return res.status(400).json({ message: 'fromDate and toDate are required' });
+      }
+      if (new Date(toDate) < new Date(fromDate)) {
+        return res.status(400).json({ message: 'toDate must be after fromDate' });
+      }
+
+      // 3. Table names
+      const srcTable = 'unified_alarm_tb';
+      const archiveTable = 'unified_alarm_tb_archive';   // create this table if it doesn't exist
+
+      // 4. Build dynamic WHERE clause
+      let whereClause = ` WHERE "FirstReportTime" BETWEEN $1 AND $2`;
+      const params = [fromDate, toDate];
+      let paramIndex = 3;
+
+      if (nodeName) {
+        whereClause += ` AND "Name" = $${paramIndex++}`;
+        params.push(nodeName);
+      }
+
+      if (category) {
+        whereClause += ` AND "Category" ILIKE $${paramIndex++}`;
+        params.push(category);
+      }
+
+      // 5. Count records that will be moved
+      const countQuery = `SELECT COUNT(*) FROM ${srcTable} ${whereClause}`;
+      const countResult = await client.query(countQuery, params);
+      const recordsToMove = parseInt(countResult.rows[0].count, 10);
+
+      let archivedCount = 0;
+      let deletedCount = 0;
+
+      if (recordsToMove > 0) {
+        // 6. Archive the records
+        const archiveQuery = `
+          INSERT INTO ${archiveTable} (
+            "id",
+            "Name",
+            "IPAddress",
+            "DeviceType",
+            "AlarmID",
+            "Status",
+            "Category",
+            "FirstReportTime",
+            archived_at
+          )
+          SELECT
+            "id",
+            "Name",
+            "IPAddress",
+            "DeviceType",
+            "AlarmID",
+            "Status",
+            "Category",
+            "FirstReportTime",
+            $${paramIndex}
+          FROM ${srcTable}
+          ${whereClause}
+        `;
+
+        const archiveParams = [...params, new Date().toISOString()];
+        await client.query(archiveQuery, archiveParams);
+        archivedCount = recordsToMove;
+
+        // 7. Delete from source table
+        const deleteQuery = `DELETE FROM ${srcTable} ${whereClause}`;
+        const deleteResult = await client.query(deleteQuery, params);
+        deletedCount = deleteResult.rowCount;
+      }
+
+      // 8. Optional broadcast
+      await broadcastAlarms('alarms');
+
+      // 9. Log user activity
+      await logUserActivity(client)(() => ({
+        action: 'ALARM_DELETE',
+        details: {
+          table: 'unified_alarm_tb',
+          node_name: nodeName || 'All',
+          category: category || 'All',
+          from_date: fromDate,
+          to_date: toDate,
+          archived_count: archivedCount,
+          deleted_count: deletedCount,
+          deleted_by: req.user.username,
+        },
+        username: req.user.username,
+      }))(req, res, () => {});
+
+      // 10. Success response
+      res.status(200).json({
+        message: `${archivedCount} alarms archived and ${deletedCount} alarms deleted successfully`,
+        deletedCount,
+      });
+
+    } catch (error) {
+      logger.error(`Error archiving/deleting alarms: ${error.message}`);
+      res.status(500).json({
+        message: 'Failed to archive/delete alarms',
+        error: error.message,
+      });
+    } finally {
+      client.release();
+    }
+  });
+
+    router.delete('/api/archive-alarms', authenticateToken, async (req, res) => {
+      const { category } = req.params;
+      const { name, fromDate, toDate, userId, password } = req.body;
+
+      console.log('delete.......');
+      let client;
+      try {
+        client = await pool.connect();
+
+        // ✅ Validate credentials
+        const userRes = await client.query(
+          'SELECT id, password_hash FROM users WHERE "userId" = $1 AND is_active = TRUE',
+          [userId]
+        );
+        if (userRes.rowCount === 0) return res.status(401).json({ message: 'Invalid user ID' });
+        const valid = await bcrypt.compare(password, userRes.rows[0].password_hash);
+        if (!valid) return res.status(401).json({ message: 'Incorrect password' });
+
+        if (fromDate && toDate && new Date(toDate) < new Date(fromDate))
+          return res.status(400).json({ message: 'toDate must be after fromDate' });
+
+        // const categories = category === 'all'
+        //   ? ['optical', 'rasta', 'io', 'slotstatus', 'health', 'forcepickup']
+        //   : [category.toLowerCase()];
+
+        // if (categories.some(cat => !tableMap[cat]))
+        //   return res.status(400).json({ message: 'Invalid category' });
+
+        let totalDeletedCount = 0;
+        await client.query('BEGIN');
+
+        try {
+          // for (const cat of categories) {
+            // const table = tableMap[cat];
+            // let delQuery = `DELETE FROM ${table} WHERE 1=1`;
+            let delQuery = `DELETE FROM unified_alarm_tb_archive WHERE 1=1`;
+            
+            const params = [];
+            let idx = 1;
+
+            if (name) { delQuery += ` AND LOWER('Name') = LOWER($${idx++})`; params.push(name); }
+            if (fromDate && toDate) { delQuery += ` AND "FirstReportTime" BETWEEN $${idx++} AND $${idx++}`; params.push(fromDate, toDate); }
+
+            const resDel = await client.query(delQuery, params);
+            totalDeletedCount += resDel.rowCount;
+        //  }
+
+          await client.query('COMMIT');
+
+          await logUserActivity(client)(() => ({
+            action: 'ARCHIVE_ALARM_DELETE',
+            details: {
+              category,
+              node_name: name || 'All',
+              from_date: fromDate || null,
+              to_date: toDate || null,
+              deleted_count: totalDeletedCount,
+              deleted_by: req.user.username,
+            },
+            username: req.user.username,
+          }))(req, res, () => {});
+
+          res.status(200).json({
+            message: totalDeletedCount > 0
+              ? `${totalDeletedCount} archived alarms deleted`
+              : 'No alarms matched',
+            deletedCount: totalDeletedCount,
+          });
+        } catch (error) {
+          await client.query('ROLLBACK');
+          throw error;
+        }
+      } catch (error) {
+        logger.error(`Error deleting archived alarms: ${error.message}`);
+        res.status(500).json({ message: 'Failed to delete', error: error.message });
+      } finally {
+        if (client) client.release();
+      }
+    });
+
+    
+    router.get('/api/archive-alarms/export', authenticateToken, async (req, res) => {
+    const { nodeName, category, fromDate, toDate, proceed = 'false' } = req.query;
+
+    const MAX_ALARM_LIMIT = 10000;
+    const MAX_MONTHS = 3;
+
+    const clientIp = req.ip || 'unknown';
+    let client;
+
+    try {
+      client = await pool.connect();
+
+      // ========== Validate Date Range ==========
+      if (fromDate && toDate) {
+        const from = new Date(fromDate);
+        const to = new Date(toDate);
+
+        if (to < from) {
+          return res.status(400).json({ message: 'toDate must be after fromDate' });
+        }
+
+        const threeMonthsAgo = new Date(to);
+        threeMonthsAgo.setMonth(threeMonthsAgo.getMonth() - MAX_MONTHS);
+
+        if (from < threeMonthsAgo) {
+          return res.status(400).json({
+            message: `Export Date range cannot exceed ${MAX_MONTHS} months (90 Days).`,
+          });
+        }
+      }
+
+      const table = 'unified_alarm_tb_archive';
+
+      // ========== Build WHERE clause ==========
+      let whereClause = ` WHERE 1=1`;
+      const params = [];
+      let idx = 1;
+
+      if (nodeName) {
+        whereClause += ` AND "Name" = $${idx++}`;
+        params.push(nodeName);
+      }
+
+      if (category) {
+        whereClause += ` AND "Category" ILIKE $${idx++}`;
+        params.push(category);
+      }
+
+      if (fromDate && toDate) {
+        whereClause += ` AND "FirstReportTime" BETWEEN $${idx++} AND $${idx++}`;
+        params.push(fromDate, toDate);
+      }
+
+      // ========== Count total ==========
+      const countQuery = `SELECT COUNT(*) AS count FROM ${table} ${whereClause}`;
+      const countResult = await client.query(countQuery, params);
+      const alarmCount = parseInt(countResult.rows[0].count, 10);
+
+      // ========== Check limit ==========
+      if (alarmCount > MAX_ALARM_LIMIT && proceed !== 'true') {
+        return res.status(400).json({
+          message: `Export exceeds the maximum limit of ${MAX_ALARM_LIMIT} alarms.`,
+          totalCount: alarmCount,
+          limitExceeded: true,
+        });
+      }
+
+      // ========== Fetch data ==========
+      // let query = `
+      //   SELECT 
+      //     "AlarmID",
+      //     "AlarmName",
+      //     "FirstReportTime",
+      //     "SourceName",
+      //     "Location",
+      //     "IPAddress",
+      //     "DeviceType",
+      //     "Category",
+      //     "archived_at"
+      //   FROM ${table}
+      //   ${whereClause}
+      //   ORDER BY "FirstReportTime" DESC
+      // `;
+       let query = `
+      SELECT
+        "id",
+        "Name"            AS node_name,
+        "DeviceType"      AS model,       
+        "IPAddress"       AS ip_address,      
+        "Category"        AS category,
+        "AlarmID"         AS alarm_id,
+        "Status"          AS status,
+        "FirstReportTime" AS timestamp,
+        "archived_at"
+      FROM unified_alarm_tb_archive
+      ${whereClause}
+      ORDER BY "FirstReportTime" DESC, "id" DESC
+    `;
+
+      if (proceed === 'true') {
+        query += ` LIMIT ${MAX_ALARM_LIMIT}`;
+      }
+
+      const alarmsResult = await client.query(query, params);
+
+      const allAlarms = alarmsResult.rows.map((a) => ({
+        node_name: a.node_name || 'Unknown',
+        model: a.model || 'Unknown',
+        alarm_id: a.alarm_id || 'N/A',
+        status: a.status || 'N/A',
+        timestamp: a.timestamp,
+        ip_address: a.ip_address || 'N/A',
+        // location: a.Location || 'N/A',
+        category: a.category || 'N/A',
+        archived_at: a.archived_at,
+      }));
+
+      // ========== Log activity ==========
+      await logUserActivity(client)(() => ({
+        action: 'ARCHIVE_ALARM_EXPORT',
+        details: JSON.stringify({
+          node_name: nodeName || 'All Nodes',
+          category: category || 'All',
+          from_date: fromDate || null,
+          to_date: toDate || null,
+          exported_count: allAlarms.length,
+          total_count: alarmCount,
+          client_ip: clientIp,
+          username: req.user?.username,
+          timestamp: new Date().toISOString(),
+        }),
+        username: req.user?.username,
+      }))(req, res, () => {});
+
+      // ========== Response ==========
+      res.status(200).json({
+        alarms: allAlarms,
+        totalCount: alarmCount,
+        exportedCount: allAlarms.length,
+      });
+
+    } catch (err) {
+      logger.error(`Export failed: ${err.message}`);
+      res.status(500).json({
+        message: 'Export failed',
+        error: err.message,
+      });
+    } finally {
+      if (client) client.release();
+    }
+      });
+
+      
+// router.get('/api/archive-alarms/export', authenticateToken, async (req, res) => {
+    //   const { category } = req.params;
+    //   const { nodeName, fromDate, toDate, proceed = 'false' } = req.query;
+
+    //   const MAX_ALARM_LIMIT = 10000;
+    //   const MAX_MONTHS = 3;
+
+    //   const clientIp = req.ip || 'unknown';
+    //   let client;
+
+    //   try {
+    //     client = await pool.connect();
+
+    //     // ✅ Validate date range and limit duration
+    //     if (fromDate && toDate) {
+    //       const from = new Date(fromDate);
+    //       const to = new Date(toDate);
+
+    //       if (to < from) {
+    //         return res.status(400).json({ message: 'toDate must be after fromDate' });
+    //       }
+
+    //       const threeMonthsAgo = new Date(to);
+    //       threeMonthsAgo.setMonth(threeMonthsAgo.getMonth() - MAX_MONTHS);
+
+    //       if (from < threeMonthsAgo) {
+    //         return res.status(400).json({
+    //               message: `Export Date range cannot exceed ${MAX_MONTHS} months (90 Days).`,
+    //         });
+    //       }
+    //     }
+
+    //     let allAlarms = [];
+    //     let alarmCount = 0;
+
+    //     // if (category === 'all') {
+    //     //   const categories = ['optical', 'rasta', 'io', 'slotstatus', 'health', 'forcepickup'];
+    //     //   const categoryDisplayMap = {
+    //     //     optical: 'Optical',
+    //     //     rasta: 'Rasta',
+    //     //     io: 'IO',
+    //     //     slotstatus: 'Slot',
+    //     //     health: 'Health',
+    //     //     forcepickup: 'ForcePickup',
+    //     //   };
+
+    //     //   // ✅ Count alarms in all categories
+    //     //   const countPromises = categories.map(async (cat) => {
+    //     //     const table = tableMap[cat];
+    //     //     let countQuery = `SELECT COUNT(*) AS count FROM ${table} WHERE 1=1`;
+    //     //     const params = [];
+    //     //     let idx = 1;
+
+    //     //     if (nodeName) {
+    //     //       countQuery += ` AND LOWER(name) = LOWER($${idx++})`;
+    //     //       params.push(nodeName);
+    //     //     }
+    //     //     if (fromDate && toDate) {
+    //     //       countQuery += ` AND "FirstReportTime" BETWEEN $${idx++} AND $${idx++}`;
+    //     //       params.push(fromDate, toDate);
+    //     //     }
+
+    //     //     const result = await client.query(countQuery, params);
+    //     //     return parseInt(result.rows[0].count, 10);
+    //     //   });
+
+    //     //   const counts = await Promise.all(countPromises);
+    //     //   alarmCount = counts.reduce((a, b) => a + b, 0);
+
+    //     //   // ✅ Enforce max limit unless proceed=true
+    //     //   if (alarmCount > MAX_ALARM_LIMIT && proceed !== 'true') {
+    //     //     return res.status(400).json({
+    //     //       message: `Export exceeds the maximum limit of ${MAX_ALARM_LIMIT} alarms.`,
+    //     //       totalCount: alarmCount,
+    //     //       limitExceeded: true,
+    //     //     });
+    //     //   }
+
+    //     //   // ✅ Fetch all alarms with optional limit
+    //     //   const results = await Promise.all(
+    //     //     categories.map(async (cat) => {
+    //     //       const table = tableMap[cat];
+    //     //       let query = `
+    //     //         SELECT 
+    //     //           "SNo", name AS node_name, type, "station_primary_id",
+    //     //           "IPAddress" AS ip_address, "AlarmID" AS alarm_id, "Status" AS status,
+    //     //           "FirstReportTime" AS timestamp, archived_at
+    //     //         FROM ${table} WHERE 1=1
+    //     //       `;
+    //     //       const params = [];
+    //     //       let idx = 1;
+
+    //     //       if (nodeName) {
+    //     //         query += ` AND LOWER(name) = LOWER($${idx++})`;
+    //     //         params.push(nodeName);
+    //     //       }
+    //     //       if (fromDate && toDate) {
+    //     //         query += ` AND "FirstReportTime" BETWEEN $${idx++} AND $${idx++}`;
+    //     //         params.push(fromDate, toDate);
+    //     //       }
+
+    //     //       query += ` ORDER BY "FirstReportTime" DESC`;
+    //     //       if (proceed !== 'true') query += ` LIMIT ${MAX_ALARM_LIMIT}`;
+
+    //     //       const alarms = await client.query(query, params);
+    //     //       return alarms.rows.map(a => ({
+    //     //         id: a.SNo,
+    //     //         node_name: a.node_name || 'Unknown',
+    //     //         type: a.type || 'Unknown',
+    //     //         station_id: a.station_primary_id || 'N/A',
+    //     //         alarm_id: a.alarm_id,
+    //     //         status: a.status,
+    //     //         timestamp: a.timestamp,
+    //     //         ip_address: a.ip_address,
+    //     //         archived_at: a.archived_at,
+    //     //         category: categoryDisplayMap[cat],
+    //     //       }));
+    //     //     })
+    //     //   );
+
+    //     //   allAlarms = results.flat();
+    //     // } else 
+
+    //       {
+    //      // const table = tableMap[category];
+
+    //   //   console.log("/api/archive-alarms/export..........");
+    //       // ✅ Count alarms in selected category
+    //       let countQuery = `SELECT COUNT(*) AS count FROM alarm_tb_archive WHERE 1=1`;
+    //       const countParams = [];
+    //       let idx = 1;
+
+    //       if (nodeName) {
+    //         countQuery += ` AND LOWER('SourceName') = LOWER($${idx++})`;
+    //         countParams.push(nodeName);
+    //       }
+    //       if (fromDate && toDate) {
+    //         countQuery += ` AND "FirstReportTime" BETWEEN $${idx++} AND $${idx++}`;
+    //         countParams.push(fromDate, toDate);
+    //       }
+
+    //       const countResult = await client.query(countQuery, countParams);
+    //       alarmCount = parseInt(countResult.rows[0].count, 10);
+
+    //       // ✅ Enforce max limit unless proceed=true
+    //       if (alarmCount > MAX_ALARM_LIMIT && proceed !== 'true') {
+    //         return res.status(400).json({
+    //           message: `Export exceeds the maximum limit of ${MAX_ALARM_LIMIT} alarms.`,
+    //           totalCount: alarmCount,
+    //           limitExceeded: true,
+    //         });
+    //       }
+
+    //       // ✅ Fetch alarms from selected category
+    //       // let query = `
+    //       //   SELECT 
+    //       //     "SNo", name AS node_name, type, "station_primary_id",
+    //       //     "IPAddress" AS ip_address, "AlarmID" AS alarm_id, "Status" AS status,
+    //       //     "FirstReportTime" AS timestamp, archived_at
+    //       //   FROM ${table} WHERE 1=1
+    //       // `;
+
+    //       const table = "alarm_tb_archive";
+
+    //        let query = `
+    //         SELECT 
+    //          "AlarmID","AlarmName","FirstReportTime","SourceName","Location","IPAddress",
+    //          "DeviceType","archived_at"
+    //         FROM ${table} WHERE 1=1
+    //       `;
+    //       const queryParams = [];
+    //       let queryIdx = 1;
+
+    //       if (nodeName) {
+    //         // query += ` AND LOWER('SourceName') = LOWER($${queryIdx++})`;
+    //            query += ` AND "SourceName" = $${queryIdx++}`;
+    //         queryParams.push(nodeName);
+    //       }
+    //       if (fromDate && toDate) {
+    //         query += ` AND "FirstReportTime" BETWEEN $${queryIdx++} AND $${queryIdx++}`;
+    //         queryParams.push(fromDate, toDate);
+    //       }
+
+    //       query += ` ORDER BY "FirstReportTime" DESC`;
+    //       if (proceed !== 'true') query += ` LIMIT ${MAX_ALARM_LIMIT}`;
+
+    //       const alarmsResult = await client.query(query, queryParams);
+    //        //console.log("alarmsResult..",alarmsResult);
+    //       allAlarms = alarmsResult.rows.map(a => ({
+    //        // id: a.SNo,
+    //         node_name: a.SourceName || 'Unknown',
+    //         model: a.DeviceType || 'Unknown',
+    //        // station_id: a.station_primary_id || 'N/A',
+    //         alarm_id: a.AlarmID,
+    //         status: a.AlarmName,
+    //         timestamp: a.FirstReportTime,
+    //         ip_address: a.IPAddress,
+    //         archived_at: a.archived_at,
+    //         location: a.Location,
+    //         // category:
+    //         //   category === 'forcepickup'
+    //         //     ? 'ForcePickup'
+    //         //     : category.charAt(0).toUpperCase() + category.slice(1),
+    //       }));
+    //     }
+    //    // console.log("alarmsResult...........",allAlarms);
+
+    //     // ✅ Log successful export
+    //     await logUserActivity(client)(() => ({
+    //       action: 'ARCHIVE_ALARM_EXPORT',
+    //       details: JSON.stringify({
+    //         category,
+    //         node_name: nodeName || 'All Nodes',
+    //         from_date: fromDate || null,
+    //         to_date: toDate || null,
+    //         exported_count: allAlarms.length,
+    //         client_ip: clientIp,
+    //         username: req.user?.username,
+    //         timestamp: new Date().toISOString(),
+    //       }),
+    //       username: req.user?.username,
+    //     }))(req, res, () => {});
+
+    //     res.status(200).json({ alarms: allAlarms, totalCount: alarmCount });
+    //   } catch (err) {
+    //     logger.error(`Export failed for ${category}: ${err.message}`);
+    //     res.status(500).json({ message: 'Export failed', error: err.message });
+    //   } finally {
+    //     if (client) client.release();
+    //   }
+    // });
+   
+    // router.get('/api/archive-alarms', authenticateToken, async (req, res) => {
+    //   const { category } = req.params;
+    //   const { nodeName, fromDate, toDate, page = 1, pageSize = 100 } = req.query;
+
+
+    //   let client;
+    //   try {
+    //     client = await pool.connect();
+
+    //     if (fromDate && toDate && new Date(toDate) < new Date(fromDate)) {
+    //       return res.status(400).json({ message: 'toDate must be after fromDate' });
+    //     }
+
+    //     const pageNum = parseInt(page, 10);
+    //     const pageSizeNum = parseInt(pageSize, 10);
+    //     if (isNaN(pageNum) || pageNum < 1 || isNaN(pageSizeNum) || pageSizeNum < 1) {
+    //       return res.status(400).json({ message: 'Invalid page or pageSize' });
+    //     }
+
+    //     let allAlarms = [];
+    //     let totalRecords = 0;
+    //     let totalPages = 1;
+
+    //     console.log("alarm_tb_archive ....");
+       
+    //       const table = "alarm_tb_archive";//tableMap[category];
+    //       let query = `
+    //         SELECT 
+    //          "AlarmID","AlarmName","FirstReportTime","SourceName","Location","IPAddress",
+    //          "DeviceType","archived_at"
+    //         FROM ${table} WHERE 1=1
+    //       `;
+    //       let countQuery = `SELECT COUNT(*) FROM ${table} WHERE 1=1`;
+    //       const params = [], countParams = [];
+    //       let idx = 1;
+
+    //       if (nodeName) {
+    //         query += ` AND LOWER("SourceName") = LOWER($${idx})`;
+    //         countQuery += ` AND LOWER("SourceName") = LOWER($${idx++})`;
+    //         params.push(nodeName); countParams.push(nodeName);
+    //       }
+    //       if (fromDate && toDate) {
+    //         query += ` AND "FirstReportTime" BETWEEN $${idx} AND $${idx + 1}`;
+    //         countQuery += ` AND "FirstReportTime" BETWEEN $${idx++} AND $${idx++}`;
+    //         params.push(fromDate, toDate); countParams.push(fromDate, toDate);
+    //       }
+
+    //       const countResult = await client.query(countQuery, countParams);
+    //       totalRecords = parseInt(countResult.rows[0].count, 10);
+
+    //       query += ` ORDER BY "FirstReportTime" DESC LIMIT $${idx++} OFFSET $${idx}`;
+    //       params.push(pageSizeNum, (pageNum - 1) * pageSizeNum);
+
+    //       const alarmsResult = await client.query(query, params);
+    //       //console.log("alarmsResult.....",alarmsResult);
+    //       allAlarms = alarmsResult.rows.map(a => ({
+    //        // id: a.SNo,
+    //         node_name: a.SourceName || 'Unknown',
+    //         model: a.DeviceType || 'Unknown',
+    //        // station_id: a.station_primary_id || 'N/A',
+    //         alarm_id: a.AlarmID,
+    //         status: a.AlarmName,
+    //         location: a.Location,
+    //         timestamp: a.FirstReportTime,
+    //         ip_address: a.IPAddress,
+    //         archived_at: a.archived_at,
+          
+    //       }));
+    //       totalPages = Math.ceil(totalRecords / pageSizeNum);
+    //    // }
+
+    //     res.status(200).json({ alarms: allAlarms, totalRecords, page: pageNum, pageSize: pageSizeNum, totalPages });
+    //   } catch (err) {
+    //     logger.error(`Error fetching archived ${category} alarms: ${err.message}`);
+    //     res.status(500).json({ error: `Failed to fetch archived ${category} alarms`, details: err.message });
+    //   } finally {
+    //     if (client) client.release();
+    //   }
+    // });
+   
+    router.get('/api/archive-alarms', authenticateToken, async (req, res) => {
+      const { 
+        nodeName, 
+        category, 
+        fromDate, 
+        toDate, 
+        page = 1, 
+        pageSize = 100,
+        sortBy = 'timestamp',
+        sortOrder = 'DESC'
+      } = req.query;
+
+      let client;
+
+      try {
+        client = await pool.connect();
+
+        // Validation
+        if (fromDate && toDate && new Date(toDate) < new Date(fromDate)) {
+          return res.status(400).json({ message: 'toDate must be after fromDate' });
+        }
+
+        const pageNum = parseInt(page, 10);
+        const pageSizeNum = parseInt(pageSize, 10);
+
+        if (isNaN(pageNum) || pageNum < 1 || isNaN(pageSizeNum) || pageSizeNum < 1) {
+          return res.status(400).json({ message: 'Invalid page or pageSize' });
+        }
+
+        // Use the correct archive table
+        // Change this if your archive table has a different name
+        const table = 'unified_alarm_tb_archive';   // or 'alarm_tb_archive' if you still use the old one
+
+        // Build WHERE clause
+        let whereClause = ` WHERE 1=1`;
+        const params = [];
+        let paramIndex = 1;
+
+        if (nodeName) {
+          whereClause += ` AND "Name" = $${paramIndex++}`;          // or "SourceName" if old table
+          params.push(nodeName);
+        }
+
+        if (category) {
+          whereClause += ` AND "Category" ILIKE $${paramIndex++}`;
+          params.push(category);
+        }
+
+        if (fromDate && toDate) {
+          whereClause += ` AND "FirstReportTime" BETWEEN $${paramIndex++} AND $${paramIndex++}`;
+          params.push(fromDate, toDate);
+        }
+
+        // Count total
+        const countQuery = `SELECT COUNT(*) AS count FROM ${table} ${whereClause}`;
+        const countResult = await client.query(countQuery, params);
+        const totalRecords = parseInt(countResult.rows[0].count, 10);
+        const totalPages = Math.ceil(totalRecords / pageSizeNum) || 1;
+
+        // Main query
+        const query = `
+          SELECT
+            "id",
+            "Name"            AS node_name,
+            "DeviceType"      AS model,           
+            "IPAddress"       AS ip_address,           
+            "Category"        AS category,
+            "AlarmID"         AS alarm_id,
+            "Status"          AS status,
+            "FirstReportTime" AS timestamp,
+            "archived_at"
+          FROM ${table}
+          ${whereClause}
+          ORDER BY "FirstReportTime" DESC, "id" DESC
+          LIMIT $${paramIndex++} OFFSET $${paramIndex}
+        `;
+
+        const queryParams = [...params, pageSizeNum, (pageNum - 1) * pageSizeNum];
+        const alarmsResult = await client.query(query, queryParams);
+
+        const alarms = alarmsResult.rows.map((row) => ({
+          id: row.id,
+          node_name: row.node_name || 'Unknown',
+          model: row.model || 'Unknown',         
+          ip_address: row.ip_address || 'N/A',         
+          category: row.category || 'N/A',
+          alarm_id: row.alarm_id || 'N/A',
+          status: row.status || 'N/A',
+          timestamp: row.timestamp,
+          archived_at: row.archived_at,
+        }));
+
+        res.status(200).json({
+          alarms,
+          totalRecords,
+          page: pageNum,
+          pageSize: pageSizeNum,
+          totalPages,
+        });
+
+      } catch (err) {
+        logger.error(`Error fetching archived alarms: ${err.message}`);
+        res.status(500).json({
+          message: 'Failed to fetch archived alarms',
+          error: err.message,
+        });
+      } finally {
+        if (client) client.release();
+      }
+    });
+
+    router.post("/api/telnet", authenticateToken, async (req, res) => {
+      const { nodeId, ipType } = req.body;
+
+      // Validate required fields
+      if (!nodeId || !ipType || !["primary", "secondary"].includes(ipType)) {
+        logger.error(
+          `Invalid request: nodeId and ipType (primary/secondary) are required`
+        );
+        return res.status(400).json({
+          error: "nodeId and ipType (primary or secondary) are required",
+        });
+      }
+
+      try {
+        // Fetch node details (Postgres uses $1 instead of ?)
+        const node = await dbGetAsync(
+          "SELECT name, primary_ip, secondary_ip, station_primary_id FROM hierarchical_items WHERE id = $1",
+          [nodeId]
+        );
+
+        if (!node) {
+          logger.error(`Node not found for ID: ${nodeId}`);
+          return res.status(404).json({ error: "Node not found" });
+        }
+
+        const ipAddress =
+          ipType === "primary" ? node.primary_ip : node.secondary_ip;
+
+        if (!ipAddress) {
+          logger.error(
+            `No ${ipType} IP address available for node ID: ${nodeId}`
+          );
+          return res
+            .status(400)
+            .json({ error: `No ${ipType} IP address available for this node` });
+        }
+
+        // Log Telnet activity using logUserActivity
+        await new Promise((resolve, reject) => {
+          const logDetails = {
+            node_name: node.name,
+            ip_type: ipType,
+            ip_address: ipAddress,
+            station_primary_id: node.station_primary_id || null,
+            user_id: req.user?.id,
+            username: req.user?.username,
+          };
+
+          logUserActivity(pool)((req) => ({
+            action: "TELNET_ACCESS",
+            details: JSON.stringify(logDetails),
+          }))(req, res, (err) => {
+            if (err) {
+              logger.error(
+                `Failed to log Telnet activity for node ID ${nodeId}: ${err.message}`
+              );
+              reject(err);
+            } else {
+              resolve();
+            }
+          });
+        });
+
+        res.status(200).json({ message: "Telnet activity logged successfully" });
+      } catch (err) {
+        logger.error(
+          `Error logging Telnet activity for node ID ${nodeId}: ${err.message}`
+        );
+        res
+          .status(500)
+          .json({ error: "Failed to log Telnet activity", details: err.message });
+      }
+    });
+
+    // POST /api/log-activity
+    router.post(  "/api/log-activity",
+    (req, res, next) => {
+      // Check for session-based authentication FIRST
+      if (req.session && req.session.user) {
+        req.user = {
+          id: req.session.user.id,
+          username: req.session.user.username,
+        };
+        next();
+        return;
+      }
+
+      // Fallback to username from request body (for cases without session)
+      if (req.body.username) {
+        req.user = {
+          id: null,
+          username: req.body.username,
+        };
+        next();
+      } else {
+        req.user = { id: null, username: "anonymous" };
+        next();
+      }
+    },
+    logUserActivity(pool)((req, socket) => ({
+      action: req.body.actionType,
+      details: req.body.details,
+      username: req.user.username,
+    })),
+    async (req, res) => {
+      res.status(200).json({ message: "Activity logged" });
+    }
+    );
+
+    // GET /api/user-activity-logs
+    router.get("/api/user-activity-logs", authenticateToken, async (req, res) => {
+    const {
+      startDate,
+      endDate,
+      username,
+      actionType,
+      page = 1,
+      pageSize = 50,
+    } = req.query;
+
+    // Build WHERE clause and parameters
+    let whereClause = "WHERE 1=1";
+    const params = [];
+    let paramIndex = 1;
+
+    if (startDate) {
+      whereClause += ` AND "timestamp"::date >= $${paramIndex++}`;
+      params.push(startDate);
+    }
+    if (endDate) {
+      whereClause += ` AND "timestamp"::date <= $${paramIndex++}`;
+      params.push(endDate);
+    }
+    if (username) {
+      whereClause += ` AND "username" = $${paramIndex++}`;
+      params.push(username);
+    }
+    if (actionType) {
+      whereClause += ` AND LOWER("action_type") = LOWER($${paramIndex++})`;
+      params.push(actionType);
+    }
+
+    try {
+      // Get all counts with one query
+      const countQuery = `
+        SELECT
+          COUNT(*) AS total,
+          COUNT(*) FILTER (WHERE "timestamp"::date = CURRENT_DATE) AS today,
+          COUNT(*) FILTER (WHERE "timestamp" >= CURRENT_DATE - INTERVAL '7 days') AS week,
+          COUNT(*) FILTER (WHERE "timestamp" >= CURRENT_DATE - INTERVAL '30 days') AS month
+        FROM user_activity_logs
+        ${whereClause}
+      `;
+      const countResult = await pool.query(countQuery, params);
+      const { total, today, week, month } = countResult.rows[0];
+      const totalLogs = parseInt(total, 10) || 0;
+      const todayLogs = parseInt(today, 10) || 0;
+      const weekLogs = parseInt(week, 10) || 0;
+      const monthLogs = parseInt(month, 10) || 0;
+
+      // Get paginated log data
+      const logsQuery = `
+        SELECT "id", "user_id", "username", "action_type", "details", "ip_address", "timestamp"
+        FROM user_activity_logs
+        ${whereClause}
+        ORDER BY "timestamp" DESC
+        LIMIT $${paramIndex++} OFFSET $${paramIndex++}
+      `;
+      const logsParams = [...params, parseInt(pageSize), (parseInt(page) - 1) * parseInt(pageSize)];
+      const logsResult = await pool.query(logsQuery, logsParams);
+      const logs = logsResult.rows;
+
+      // Get activity trends for the last 24 hours
+      const joinConditions = whereClause.replace("WHERE 1=1", "");
+      const trendQuery = `
+        SELECT
+          hour_series.hour AS time,
+          COUNT(ual."id") AS count
+        FROM
+          generate_series(
+            date_trunc('hour', NOW() - INTERVAL '23 hours'),
+            date_trunc('hour', NOW()),
+            '1 hour'
+          ) AS hour_series(hour)
+        LEFT JOIN
+          user_activity_logs ual ON date_trunc('hour', ual."timestamp") = hour_series.hour
+          ${joinConditions}
+        GROUP BY
+          hour_series.hour
+        ORDER BY
+          hour_series.hour ASC
+      `;
+      const trendResult = await pool.query(trendQuery, params);
+      const last24Hours = trendResult.rows.map((row) => ({
+        time: new Date(row.time).toLocaleTimeString("en-US", {
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        count: parseInt(row.count, 10) || 0,
+      }));
+
+      // Send final response
+      res.status(200).json({
+        logs,
+        total: totalLogs,
+        todayCount: todayLogs,
+        weekCount: weekLogs,
+        monthCount: monthLogs,
+        activityTrends: last24Hours,
+        page: parseInt(page),
+        pageSize: parseInt(pageSize),
+        totalPages: Math.ceil(totalLogs / pageSize),
+      });
+    } catch (err) {
+      logger.error("Error fetching user activity logs:", err.message);
+      res.status(500).json({ error: "Failed to fetch logs" });
+    }
+    });
+
+    // GET /api/user-activity-logs/export
+    router.get("/api/user-activity-logs/export", authenticateToken, async (req, res) => {
+    const {
+      startDate,
+      endDate,
+      username,
+      actionType,
+      page = 1,
+      pageSize = 50,
+      format = "excel", // Default to excel, allow "pdf"
+    } = req.query;
+
+    let whereClause = "WHERE 1=1";
+    const params = [];
+    let paramIndex = 1;
+
+    if (startDate) {
+      whereClause += ` AND "timestamp"::date >= $${paramIndex++}`;
+      params.push(startDate);
+    }
+    if (endDate) {
+      whereClause += ` AND "timestamp"::date <= $${paramIndex++}`;
+      params.push(endDate);
+    }
+    if (username) {
+      whereClause += ` AND "username" = $${paramIndex++}`;
+      params.push(username);
+    }
+    if (actionType) {
+      whereClause += ` AND LOWER("action_type") = LOWER($${paramIndex++})`;
+      params.push(actionType);
+    }
+
+    const query = `
+      SELECT "id", "user_id", "username", "action_type", "details", "ip_address", "timestamp"
+      FROM user_activity_logs
+      ${whereClause}
+      ORDER BY "timestamp" DESC
+      LIMIT $${paramIndex++} OFFSET $${paramIndex++}
+    `;
+    const queryParams = [...params, parseInt(pageSize), (parseInt(page) - 1) * parseInt(pageSize)];
+
+    try {
+      const logsResult = await pool.query(query, queryParams);
+      const logs = logsResult.rows;
+
+      // Log the export activity
+      const clientIp = req.ip || req.connection.remoteAddress || "unknown";
+      await logUserActivity(pool)((req) => ({
+        action: "USER_ACTIVITY_LOG_EXPORT",
+        details: {
+          exported_count: logs.length,
+          start_date: startDate || null,
+          end_date: endDate || null,
+          username_filter: username || null,
+          action_type_filter: actionType || null,
+          page: parseInt(page),
+          page_size: parseInt(pageSize),
+          format: format,
+          client_ip: clientIp,
+          username: req.user?.username,
+          timestamp: getIstTimestamp(),
+        },
+        username: req.user?.username,
+      }))(req, null, (err) => {
+        if (err) {
+          throw err; // Will be caught in the catch block
+        }
+      });
+
+      if (format.toLowerCase() === "pdf") {
+        // Generate PDF
+        const doc = new PDFDocument({ margin: 50 });
+        res.setHeader("Content-Type", "application/pdf");
+        res.setHeader(
+          "Content-Disposition",
+          `attachment; filename=user_activity_logs_${getIstTimestamp()}.pdf`
+        );
+        doc.pipe(res);
+
+        // PDF Title
+        doc.fontSize(20).text("User Activity Logs", { align: "center" });
+        doc.moveDown();
+
+        // Table Headers
+        const tableTop = 100;
+        const colWidths = {
+          id: 50,
+          user_id: 80,
+          username: 100,
+          action_type: 100,
+          details: 150,
+          ip_address: 80,
+          timestamp: 100,
+        };
+        let x = 50;
+        doc.fontSize(10).font("Helvetica-Bold");
+        Object.keys(colWidths).forEach((key) => {
+          doc.text(key.replace("_", " ").toUpperCase(), x, tableTop, {
+            width: colWidths[key],
+            align: "left",
+          });
+          x += colWidths[key];
+        });
+        doc.moveDown();
+
+        // Table Rows
+        doc.font("Helvetica");
+        let y = tableTop + 20;
+        logs.forEach((log) => {
+          x = 50;
+          Object.keys(colWidths).forEach((key) => {
+            const value = log[key] ? log[key].toString().substring(0, 20) : "-";
+            doc.text(value, x, y, { width: colWidths[key], align: "left" });
+            x += colWidths[key];
+          });
+          y += 20;
+          if (y > 700) {
+            doc.addPage();
+            y = 50;
+            x = 50;
+            doc.font("Helvetica-Bold");
+            Object.keys(colWidths).forEach((key) => {
+              doc.text(key.replace("_", " ").toUpperCase(), x, y, {
+                width: colWidths[key],
+                align: "left",
+              });
+              x += colWidths[key];
+            });
+            doc.moveDown();
+            y += 20;
+            doc.font("Helvetica");
+          }
+        });
+
+        doc.end();
+      } else {
+        // Excel (JSON) export
+        res.status(200).json({ logs });
+      }
+    } catch (err) {
+      // Log the failure
+      const clientIp = req.ip || req.connection.remoteAddress || "unknown";
+      await logUserActivity(pool)((req) => ({
+        action: "USER_ACTIVITY_LOG_EXPORT_FAILED",
+        details: {
+          start_date: startDate || null,
+          end_date: endDate || null,
+          username_filter: username || null,
+          action_type_filter: actionType || null,
+          page: parseInt(page),
+          page_size: parseInt(pageSize),
+          format: format,
+          error_type: err.name || "unknown",
+          error_message: err.message,
+          client_ip: clientIp,
+          user_id: req.user?.id,
+          username: req.user?.username,
+          timestamp: getIstTimestamp(),
+        },
+        username: req.user?.username,
+      }))(req, null, (err) => {
+        if (err) {
+          logger.error(`Failed to log USER_ACTIVITY_LOG_EXPORT_FAILED: ${err.message}`);
+        }
+      });
+
+      logger.error("Error exporting user activity logs:", err.message);
+      res.status(500).json({ error: "Failed to export logs" });
+    }
+    });
+
+
+    return router;
+    };
