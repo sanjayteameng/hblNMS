@@ -487,6 +487,7 @@ const onOpenPortNaming = useCallback(({ props }) => {
         id: nodeId,
         model,
         name: nodeData.name || nodeData.station_name || "Unknown Node",
+        ip_address: nodeData.ip_address || nodeData.primary_ip || "",
         portCount,
       },
     ];

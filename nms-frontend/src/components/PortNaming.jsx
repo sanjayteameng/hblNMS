@@ -82,10 +82,9 @@ const PortNaming = ({
               Port Naming Configuration
             </h2>
 
-            <p className="text-[10px] text-white/80 mt-0.5">
-              {nodeData.name || "Device"} · {portCount} Ports
-            </p>
-          </div>
+ <p className="text-[10px] text-white/80 mt-0.5">
+  {nodeData.ip_address || "—"} · {nodeData.name || "Device"} · {portCount} Ports
+</p>     </div>
 
           <button
             onClick={closeModal}
