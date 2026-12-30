@@ -33,7 +33,7 @@ const NodeIcon5022 = ({ data }) => {
   return (
     <div className="image-node" style={nodeStyle}>
       <svg
-        viewBox="5 20 150 20"
+       viewBox="5 20 150 20"
         width="160"
         height="54.5"
         xmlns="http://www.w3.org/2000/svg"
@@ -96,43 +96,29 @@ const NodeIcon5022 = ({ data }) => {
         >
           Teamlink 5022
         </text>
-        <rect
-          x="21"
-          y="31"
-          width="23"
-          height="12"
-          rx="3"
-          ry="3"
-          fill="none"
-          stroke="#777"
-          strokeWidth="0.5"
-        />
-        <circle cx="25" cy="35" r="1" fill="#777" strokeWidth="0.5" />
-        <circle cx="30" cy="35" r="1" fill="#777" strokeWidth="0.5" />
-        <circle cx="35" cy="35" r="1" fill="#777" strokeWidth="0.5" />
-        <circle cx="25" cy="40" r="1" fill="#777" strokeWidth="0.5" />
-        <circle cx="30" cy="40" r="1" fill="#777" strokeWidth="0.5" />
-        <circle cx="35" cy="40" r="1" fill="#777" strokeWidth="0.5" />
-        <circle cx="40" cy="35" r="1" fill="#777" strokeWidth="0.5" />
-        <circle cx="40" cy="40" r="1" fill="#777" strokeWidth="0.5" />
-        <g transform="translate(50, 30)">
-          <rect
-            x="1"
-            y="6"
-            width="5"
-            height="5"
-            fill="#f0f0f0"
-            stroke="#999"
-            strokeWidth="0.5"
-          />
-          <rect
-            x="2"
-            y="7"
-            width="3"
-            height="3"
-            fill="#ccc"
-          />
-        </g>
+
+{/* Four Ethernet ports */}
+{[20, 30, 40, 50].map((x, index) => (
+  <g key={index} transform={`translate(${x}, 32)`}>
+    <path
+      d="
+       M 0 0
+        H 7
+        V 5
+        H 6
+        V 7
+        H 1
+        V 5
+        H 0
+        Z
+      "
+      fill={statusColor}
+      stroke="#171717"
+      strokeWidth="0.6"
+      strokeLinejoin="round"
+    />
+  </g>
+))}
       </svg>
     </div>
   );

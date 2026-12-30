@@ -56,6 +56,28 @@ export const openRstpConfig5080 = (nodeId) => {
   return newWindow;
 };
 
+export const openPortMapping = (nodeId, extraParams) => {             
+  const width = 1200;
+  const height = 700;
+  const left = window.screen.width / 2 - width / 2;
+  const top = window.screen.height / 2 - height / 2;
+
+  const portCount = extraParams.portCount ?? 4;
+
+  // Pass nodeId so the back panel knows which device to show
+  const url = `/port-mapping?node=${encodeURIComponent(nodeId)}`+
+    `&portCount=${encodeURIComponent(portCount)}`;
+  const features = `width=${width},height=${height},left=${left},top=${top},resizable=yes,scrollbars=yes`;
+
+  const newWindow = window.open(url, `port-mapping_${nodeId}`, features);
+
+  if (!newWindow) {
+    toast.error("Popup blocked! Please allow popups for this site.");
+  }
+
+  return newWindow;
+};
+
 
 export const openDatetimeConfig5022 = (nodeId) => {             
   const width = 1200;

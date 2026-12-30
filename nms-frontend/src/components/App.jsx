@@ -36,6 +36,8 @@ import Rstpconfig_5022 from './Rstpconfig_5022';
 import Rstpconfig_5040 from './Rstpconfig_5040';
 import Rstpconfig_5080 from './Rstpconfig_5080';
 
+import PortMapping from './PortMapping';
+
 
 import Datetimeconfig from './Datetimeconfig';
 
@@ -265,6 +267,8 @@ const App = () => {
     '/rstpconfig-5022',
     '/rstpconfig-5040',
     '/rstpconfig-5080',
+
+    '/port-mapping',
 
     '/ethernet-status',
     '/tansy-lite/e1-port-status',
@@ -728,6 +732,17 @@ const App = () => {
           element={
             isLoggedIn ? (
               <Rstpconfig_5080 userName={userName} />
+            ) : (
+              <Navigate to="/login" replace />
+            )
+          }
+        />
+
+          <Route
+          path="/port-mapping"
+          element={
+            isLoggedIn ? (
+              <PortMapping userName={userName} />
             ) : (
               <Navigate to="/login" replace />
             )

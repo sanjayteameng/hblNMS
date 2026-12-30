@@ -32,6 +32,7 @@ import Lanconfig from './Lanconfig';
 import Rstpconfig_5022 from './Rstpconfig_5022';
 import Datetimeconfig from './Datetimeconfig';
 
+
 import 'react-contexify/dist/ReactContexify.css';
 import {
 
@@ -74,6 +75,8 @@ import {
   openRstpStatus5040,
   openRstpStatus5080,
 
+  openPortMapping,
+
   openLedStatus5022,
  // openClientConfigPopup,
 //  openRastaStatusWindow,
@@ -97,6 +100,8 @@ import {
 import EditNodeAttributesFUServer from './EditNodeAttributesFUServer';
 
 import EditNodeAttributes from './EditNodeAttributes';
+
+import PortNaming from './PortNaming';
 
 import NodeMaintenanceActions from './NodeMaintenanceActions';
 // import { Trash2, RefreshCw } from 'react-feather';
@@ -196,7 +201,7 @@ const MainPanel = React.forwardRef(({ userName, privilegeLevel, selectedLocation
 
   const [rstpconfig5022, setRstpconfig5022] = useState([]);  //useState(false);
     const [lanconfig, setLanconfig] = useState([]);  //useState(false);
-   
+   const [portNamingNodes, setPortNamingNodes] = useState([]);
   //const [datetimeconfig, setDatetimeconfig] = useState(false);
         
 
@@ -464,7 +469,29 @@ const onOpenLanConfig5022 = useCallback(
   [checkPingStatus]
 );
 
+const onOpenPortNaming = useCallback(({ props }) => {
+  const { nodeId, nodeData } = props;
 
+  const model = String(nodeData.device_model || nodeData.model || "");
+
+  const portCount = model === "5080" ? 8 : 4;
+
+  setPortNamingNodes((prev) => {
+    if (prev.some((node) => node.id === nodeId)) {
+      return prev;
+    }
+
+    return [
+      ...prev,
+      {
+        id: nodeId,
+        model,
+        name: nodeData.name || nodeData.station_name || "Unknown Node",
+        portCount,
+      },
+    ];
+  });
+}, []);
 const onOpenDatetimeConfig = useCallback(
   async ({ props }) => {
     const { nodeId, nodeData } = props;
@@ -647,6 +674,21 @@ const onOpenRstpStatus5080 = useCallback(
     openRstpStatus5080(nodeId);
   },
   [checkPingStatus]
+);
+
+const onOpenPortMapping = useCallback(
+  ({ props }) => {
+    const { nodeId, nodeData } = props;
+
+    const model = String(
+      nodeData.device_model || nodeData.model || ""
+    );
+
+    const portCount = model === "5080" ? 8 : 4;
+
+    openPortMapping(nodeId, { portCount });
+  },
+  []
 );
 
 const onOpenLedStatus5022 = useCallback(
@@ -2122,7 +2164,8 @@ showDeleteModal && deleteNodeData && (
     <Menu id={lan_5022_CONTEXT_MENU_ID}>
       <Submenu label="Edit">        
         <Item onClick={onEditNodeAttributes_5022}><Edit size={14} className="mr-2" />Edit Node Attributes</Item>      
-
+         <Item onClick={onOpenPortNaming}><Edit size={14} className="mr-2" />Port Naming</Item>
+         <Item onClick={onOpenPortMapping}><Layers size={14} className="mr-2" />Port Mapping</Item>
       </Submenu>
       <Submenu label="Config">
          {/* <Item onClick={onOpenLanConfig5022}><Edit size={14} className="mr-2" />LAN Configuration 5022</Item>  */}
@@ -2234,7 +2277,11 @@ showDeleteModal && deleteNodeData && (
     <Menu id={lan_5040_CONTEXT_MENU_ID}>
       <Submenu label="Edit">
         <Item onClick={onEditNodeAttributes_5022}><Edit size={14} className="mr-2" />Edit Node Attributes 5040</Item>      
-
+         <Item onClick={onOpenPortNaming}><Edit size={14} className="mr-2" /> Port Naming</Item>
+          <Item onClick={onOpenPortMapping}>
+  <Layers size={14} className="mr-2" />
+  Port Mapping
+</Item>
       </Submenu>
       <Submenu label="Config">
           {/* <Item onClick={onOpenLanConfig5022}><Edit size={14} className="mr-2" />LAN Configuration 5040</Item>  */}
@@ -2346,7 +2393,11 @@ showDeleteModal && deleteNodeData && (
     <Menu id={lan_5080_CONTEXT_MENU_ID}>
     <Submenu label="Edit">
       <Item onClick={onEditNodeAttributes_5022}><Edit size={14} className="mr-2" />Edit Node Attributes 5080</Item>   
-
+      <Item onClick={onOpenPortNaming}><Edit size={14} className="mr-2" />Port Naming</Item>
+       <Item onClick={onOpenPortMapping}>
+  <Layers size={14} className="mr-2" />
+  Port Mapping
+</Item>
     </Submenu>
     <Submenu label="Config">
       {/* <Item onClick={onOpenLanConfig5022}><Edit size={14} className="mr-2" />LAN Configuration _5080</Item>  */}
@@ -2579,6 +2630,23 @@ showDeleteModal && deleteNodeData && (
 
         />
       ))}
+
+      {portNamingNodes.map((nodeData, index) => (
+  <PortNaming
+    key={nodeData.id}
+    showModal={true}
+    nodeData={nodeData}
+    portCount={nodeData.portCount}
+    closeModal={() =>
+      setPortNamingNodes((prev) =>
+        prev.filter((node) => node.id !== nodeData.id)
+      )
+    }
+    style={{
+      transform: `translate(${index * 20}px, ${index * 20}px)`
+    }}
+  />
+))}
 
 
   {rstpconfig5022.map((nodeData, index) => (
