@@ -749,15 +749,8 @@ router.delete(
       let deletedAlarmCount = 0;
 
       if (isDevice) {
-        /*
-         * Match alarms using node name.
-         *
-         * If your unified_alarm_tb uses "Name" for the node name,
-         * this will archive all alarms belonging to this node.
-         */
-
         const alarmWhereClause = `
-          WHERE "Name" = $1
+          WHERE "SourceName" = $1
         `;
 
         const alarmParams = [nodeName];
@@ -793,24 +786,40 @@ router.delete(
           const archiveQuery = `
             INSERT INTO unified_alarm_tb_archive (
               "id",
-              "Name",
-              "IPAddress",
-              "DeviceType",
               "AlarmID",
+              "AlarmLevel",
               "Status",
               "Category",
               "FirstReportTime",
+              "LastReportTime",
+              "SourceName",
+              "Location",
+              "Stn_Location_from",
+              "Stn_Location_to",
+              "IPAddress",
+              "DeviceType",
+              "AlarmStatus",
+              "OperationStatus",
+              "time_duration",
               archived_at
             )
             SELECT
               "id",
-              "Name",
-              "IPAddress",
-              "DeviceType",
               "AlarmID",
+              "AlarmLevel",
               "Status",
               "Category",
               "FirstReportTime",
+              "LastReportTime",
+              "SourceName",
+              "Location",
+              "Stn_Location_from",
+              "Stn_Location_to",
+              "IPAddress",
+              "DeviceType",
+              "AlarmStatus",
+              "OperationStatus",
+              "time_duration",
               $2
             FROM unified_alarm_tb
             ${alarmWhereClause}
@@ -1482,11 +1491,11 @@ router.delete(
       try {
         const query = `
           SELECT DISTINCT 
-            "Name",
+            "SourceName",
             "DeviceType" AS device_model
           FROM unified_alarm_tb_archive 
-          WHERE "Name" IS NOT NULL
-          ORDER BY "Name"
+          WHERE "SourceName" IS NOT NULL
+          ORDER BY "SourceName"
         `;
 
         //console.log("query..", query);
@@ -1495,7 +1504,7 @@ router.delete(
 
         // Return array of objects so frontend can show model + use it for category dropdown
         const result = rows.map(row => ({
-          name: row.Name,
+          name: row.SourceName,
           device_model: (row.device_model || '').toString().trim().toLowerCase()
         }));
 
@@ -1817,7 +1826,7 @@ router.delete(
 
         // Node filter
         if (nodeName) {
-          baseQuery += ` AND "Name" = $${paramIndex++}`;
+          baseQuery += ` AND "SourceName" = $${paramIndex++}`;
           params.push(nodeName);
         }
 
@@ -1837,7 +1846,7 @@ router.delete(
         const query = `
           SELECT
             "id",
-            "Name"            AS node_name,
+            "SourceName"      AS node_name,
             "IPAddress"       AS ip_address,
             "DeviceType"      AS model,
             "DeviceType"      AS device_type,
@@ -1933,7 +1942,7 @@ router.delete(
       let paramIndex = 1;
 
       if (nodeName) {
-        whereClause += ` AND "Name" = $${paramIndex++}`;
+        whereClause += ` AND "SourceName" = $${paramIndex++}`;
         params.push(nodeName);
       }
 
@@ -1964,7 +1973,7 @@ router.delete(
       let query = `
         SELECT
           "id",
-          "Name"            AS node_name,
+          "SourceName"      AS node_name,
           "DeviceType"      AS model,
           "DeviceType"      AS device_type,
           "IPAddress"       AS ip_address,
@@ -2472,7 +2481,7 @@ router.delete(
       let paramIndex = 3;
 
       if (nodeName) {
-        whereClause += ` AND "Name" = $${paramIndex++}`;
+        whereClause += ` AND "SourceName" = $${paramIndex++}`;
         params.push(nodeName);
       }
 
@@ -2494,24 +2503,40 @@ router.delete(
         const archiveQuery = `
           INSERT INTO ${archiveTable} (
             "id",
-            "Name",
-            "IPAddress",
-            "DeviceType",
             "AlarmID",
+            "AlarmLevel",
             "Status",
             "Category",
             "FirstReportTime",
+            "LastReportTime",
+            "SourceName",
+            "Location",
+            "Stn_Location_from",
+            "Stn_Location_to",
+            "IPAddress",
+            "DeviceType",
+            "AlarmStatus",
+            "OperationStatus",
+            "time_duration",
             archived_at
           )
           SELECT
             "id",
-            "Name",
-            "IPAddress",
-            "DeviceType",
             "AlarmID",
+            "AlarmLevel",
             "Status",
             "Category",
             "FirstReportTime",
+            "LastReportTime",
+            "SourceName",
+            "Location",
+            "Stn_Location_from",
+            "Stn_Location_to",
+            "IPAddress",
+            "DeviceType",
+            "AlarmStatus",
+            "OperationStatus",
+            "time_duration",
             $${paramIndex}
           FROM ${srcTable}
           ${whereClause}
@@ -2603,7 +2628,7 @@ router.delete(
             const params = [];
             let idx = 1;
 
-            if (name) { delQuery += ` AND LOWER('Name') = LOWER($${idx++})`; params.push(name); }
+            if (name) { delQuery += ` AND LOWER("SourceName") = LOWER($${idx++})`; params.push(name); }
             if (fromDate && toDate) { delQuery += ` AND "FirstReportTime" BETWEEN $${idx++} AND $${idx++}`; params.push(fromDate, toDate); }
 
             const resDel = await client.query(delQuery, params);
@@ -2683,7 +2708,7 @@ router.delete(
       let idx = 1;
 
       if (nodeName) {
-        whereClause += ` AND "Name" = $${idx++}`;
+        whereClause += ` AND "SourceName" = $${idx++}`;
         params.push(nodeName);
       }
 
@@ -2730,7 +2755,7 @@ router.delete(
        let query = `
       SELECT
         "id",
-        "Name"            AS node_name,
+        "SourceName"      AS node_name,
         "DeviceType"      AS model,       
         "IPAddress"       AS ip_address,      
         "Category"        AS category,
@@ -3148,7 +3173,7 @@ router.delete(
         let paramIndex = 1;
 
         if (nodeName) {
-          whereClause += ` AND "Name" = $${paramIndex++}`;          // or "SourceName" if old table
+          whereClause += ` AND "SourceName" = $${paramIndex++}`;
           params.push(nodeName);
         }
 
@@ -3172,7 +3197,7 @@ router.delete(
         const query = `
           SELECT
             "id",
-            "Name"            AS node_name,
+            "SourceName"      AS node_name,
             "DeviceType"      AS model,           
             "IPAddress"       AS ip_address,           
             "Category"        AS category,

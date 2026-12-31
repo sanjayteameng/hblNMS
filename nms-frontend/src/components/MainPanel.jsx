@@ -236,6 +236,7 @@ const MainPanel = React.forwardRef(({ userName, privilegeLevel, selectedLocation
   const mainPanelRef = useRef(null);
   const contextMenuPositionRef = useRef({ x: 0, y: 0 });
   const isInitialRender = useRef(true);
+  const portStatusByNodeRef = useRef(new globalThis.Map());
   const passwordInputRef = useRef(null);
   const deleteModalRef =useRef(null);
   const MIN_WIDTH = 3000;
@@ -264,6 +265,7 @@ const MainPanel = React.forwardRef(({ userName, privilegeLevel, selectedLocation
           position: { x: node.x_coordinate, y: node.y_coordinate },
           data: {
             ...node,
+            portStatus: portStatusByNodeRef.current.get(String(node.id)) || {},
             community: node.community || 'public',
             model: node.device_model || '',
             type: node.device_type || '',
@@ -960,6 +962,47 @@ const onOpenLedStatus5022 = useCallback(
 
     return () => newSocket.disconnect();
   }, []);
+
+  useEffect(() => {
+    if (!socket) return;
+
+    const applyPortStatuses = (devices) => {
+      const updates = Array.isArray(devices) ? devices : [];
+      for (const device of updates) {
+        const nodeId = String(device.nodeId);
+        portStatusByNodeRef.current.set(nodeId, {
+          ...(portStatusByNodeRef.current.get(nodeId) || {}),
+          ...(device.portStatus || {}),
+        });
+      }
+
+      setAllNodes((prevNodes) => {
+        let changed = false;
+        const nextNodes = prevNodes.map((node) => {
+          const portStatus = portStatusByNodeRef.current.get(node.id);
+          if (!portStatus || node.data.portStatus === portStatus) return node;
+          changed = true;
+          return { ...node, data: { ...node.data, portStatus } };
+        });
+        return changed ? nextNodes : prevNodes;
+      });
+    };
+
+    const onSnapshot = ({ devices }) => applyPortStatuses(devices);
+    const onUpdate = (device) => applyPortStatuses([device]);
+    const requestSnapshot = () => socket.emit('requestPortStatusSnapshot');
+
+    socket.on('portStatusSnapshot', onSnapshot);
+    socket.on('portStatusUpdate', onUpdate);
+    socket.on('connect', requestSnapshot);
+    if (socket.connected) requestSnapshot();
+
+    return () => {
+      socket.off('portStatusSnapshot', onSnapshot);
+      socket.off('portStatusUpdate', onUpdate);
+      socket.off('connect', requestSnapshot);
+    };
+  }, [socket]);
 
  
   const getDescendantDeviceIds = (nodes, locationId) => {

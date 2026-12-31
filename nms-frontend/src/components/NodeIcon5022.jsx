@@ -19,6 +19,10 @@ const NodeIcon5022 = ({ data }) => {
   ) {
     statusColor = 'red';
   }
+  const getPortColor = (index) => {
+    const status = data.portStatus?.[`eth_link${index + 1}`];
+    return status === 'up' ? '#16a34a' : status === 'down' ? '#dc2626' : '#808080';
+  };
 
   const nodeStyle = {
     borderRadius: '10px',
@@ -112,7 +116,7 @@ const NodeIcon5022 = ({ data }) => {
         H 0
         Z
       "
-      fill={statusColor}
+      fill={getPortColor(index)}
       stroke="#171717"
       strokeWidth="0.6"
       strokeLinejoin="round"

@@ -998,7 +998,7 @@ module.exports = (pool, io, logUserActivity, authorizePrivilege, deviceCache) =>
   try {
     const { oid, value } = varbinds[0];
 
-    if (!value) return;
+    if (value === undefined || value === null) return;
 
     // -----------------------------
     // Port Number from OID
@@ -1014,7 +1014,7 @@ module.exports = (pool, io, logUserActivity, authorizePrivilege, deviceCache) =>
     // Opt1B_Up
     // Eth_P2_Link_Up
     // -----------------------------
-    const parts = value.split("_");
+    const parts = String(value).split("_");
 
     if (parts.length < 2) return;
 
@@ -1063,6 +1063,12 @@ module.exports = (pool, io, logUserActivity, authorizePrivilege, deviceCache) =>
     // Device Details
     // -----------------------------
     const device = deviceCache.get(ip);
+    // Ethernet link changes for these models are alarmed by the SNMP poller
+    // from eth_link transitions. Ignore matching traps to avoid duplicate rows.
+    if (
+      category === 'Ethernet' &&
+      ['5022', '5040', '5080'].includes(String(device?.device_model || ''))
+    ) return;
   //  console.log("device",device); 
 
     const deviceName = device?.name ?? "Unknown";
@@ -1093,27 +1099,30 @@ module.exports = (pool, io, logUserActivity, authorizePrivilege, deviceCache) =>
     // Insert Alarm
     // -----------------------------
     await client.query(
+      `UPDATE unified_alarm_tb
+       SET "AlarmStatus" = 'CLOSED',
+           "LastReportTime" = $1,
+           "time_duration" = GREATEST(0, EXTRACT(EPOCH FROM ($1::timestamp - "FirstReportTime")))::TEXT
+       WHERE "SourceName" = $2 AND "AlarmID" = $3 AND "AlarmStatus" = 'OPEN'`,
+      [now, deviceName, AlarmID]
+    );
+    await client.query(
       `INSERT INTO unified_alarm_tb
       (
-        "Name",
-        "AlarmID",
-        "Status",
-        "FirstReportTime",
-        "IPAddress",
-        "Category",
-        "DeviceType",
-        "archived_at"
+        "AlarmID", "AlarmLevel", "Status", "FirstReportTime", "LastReportTime", "SourceName", "Category",
+        "Location", "Stn_Location_from", "Stn_Location_to", "IPAddress", "DeviceType", "AlarmStatus", "time_duration"
       )
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+      VALUES ($1,$2,$3,$4,$4,$5,$6,$7,'N/A','N/A',$8,$9,'OPEN','0')`,
       [
-        deviceName,
         AlarmID,
+        portStatusText === 'DOWN' ? 'Critical' : 'Info',
         portStatusText,
         now,
+        deviceName,
+        category || 'Ethernet',
+        location,
         ip,
-        category,
         deviceType,
-        timestamp
       ]
     );
 
@@ -1202,16 +1211,17 @@ console.log("Status.",Status);
 
         await client.query(
           `INSERT INTO unified_alarm_tb
-          ("Name","AlarmID","Status","FirstReportTime","IPAddress","DeviceType","archived_at")
-          VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+          ("AlarmID","AlarmLevel","Status","FirstReportTime","LastReportTime","SourceName","Category","Location","Stn_Location_from","Stn_Location_to","IPAddress","DeviceType","AlarmStatus","time_duration")
+          VALUES ($1,'Info',$2,$3,$3,$4,$5,$6,'N/A','N/A',$7,$8,'OPEN','0')`,
           [
-            nodeName,
             AlarmID,
             portStatusText,
             now,
+            nodeName,
+            category || 'Ethernet',
+            location,
             ip,
             deviceType,
-            timestamp
           ]
         );
 
@@ -1290,14 +1300,13 @@ console.log("Status.",Status);
           let category = null;
           let table = null;
           
-          category = "ethernet_status";
-          table = "alarm_tb";
+          table = 'unified_alarm_tb';
 
         //console.log("📦 Varbind Data....:", {ip, oid, type, value });
 
         if (Object.values(oidsData.Ethernet_traps || {}).includes(oid)) {
            //  console.log("📦 Varbind Data....:", {ip, oid, type, value });
-             enqueueTrap(ip, processedVarbinds, category, table, timestamp);
+             category = 'Ethernet';
           }
           else if ( Object.values(oidsData2.E1_traps || {}).includes(oid))
           {
@@ -1315,7 +1324,7 @@ console.log("Status.",Status);
             category = "Ethernet";
           }
   
-          enqueueTrap(ip, processedVarbinds, category, table, timestamp);
+          if (category) enqueueTrap(ip, processedVarbinds, category, table, timestamp);
 
           // if (
           //   Object.values(oidsData.rastaTrap || {}).includes(oid) ||
@@ -1365,20 +1374,12 @@ console.log("Status.",Status);
     });
   };
 
-  return { router, startTrapListener };
-
-
-  
-  // Paste inside the same module/function as startTrapListener, because it uses
-  // snmp, logger, dbAllAsync, createSnmpSession, deviceTypeMap, deviceCache,
-  // getIstTimestamp and handleTrapInsert1 from that scope.
-
   const POLL_INTERVAL_MS = 10000;
-  const POLL_CONCURRENCY = 10;                 // devices polled at the same time
-  const POLL_CATEGORIES = ['Ethernet_traps'];  // keys in oids.js that hold port status OIDs
-  const DEFAULT_COMMUNITY = 'public';          // used if the table has no community column
-
+  const POLL_CONCURRENCY = 50;
+  const DEFAULT_COMMUNITY = 'public';
   let pollRunning = false;
+  let pollTimer = null;
+  const lastPortStatuses = new Map();
 
   function snmpGet(session, oidList) {
     return new Promise((resolve, reject) => {
@@ -1386,76 +1387,188 @@ console.log("Status.",Status);
     });
   }
 
-  async function pollDevice(device) {
-    const { name, ip, device_type, device_model } = device;
-    if (!ip) return;
-
-    const oids = require('./oids.js');
-    const mappedType = deviceTypeMap[device_model] || deviceTypeMap[device_type];
-    if (!mappedType || !oids[mappedType]) {
-      logger.error(`Poll skipped for ${name} (${ip}): no OIDs for ${device_type}/${device_model}`);
-      return;
+  function getPortStatusSnapshot() {
+    const byNode = new Map();
+    for (const [key, status] of lastPortStatuses) {
+      const separator = key.indexOf(':');
+      const nodeId = key.slice(0, separator);
+      const portKey = key.slice(separator + 1);
+      if (!byNode.has(nodeId)) byNode.set(nodeId, {});
+      byNode.get(nodeId)[portKey] = status;
     }
+    return [...byNode.entries()].map(([nodeId, portStatus]) => ({ nodeId, portStatus }));
+  }
 
-    // handleTrapInsert1 reads the device details from deviceCache
-    deviceCache.set(ip, { ...deviceCache.get(ip), name, device_type, device_model });
-
-    const session = createSnmpSession(ip, device.community || DEFAULT_COMMUNITY);
-    session.on('error', (err) => logger.error(`SNMP session error for ${ip}: ${err.message}`));
-
-    try {
-      for (const category of POLL_CATEGORIES) {
-        const oidList = Object.values(oids[mappedType][category] || {});
-        if (oidList.length === 0) continue;
-
-        const varbinds = await snmpGet(session, oidList);
-
-        // One call per OID, because handleTrapInsert1 only reads varbinds[0]
-        for (const vb of varbinds) {
-          if (snmp.isVarbindError(vb)) {
-            logger.error(`Poll ${ip}: ${snmp.varbindError(vb)}`);
-            continue;
-          }
-          const value = Number(Buffer.isBuffer(vb.value) ? vb.value.toString('utf8') : vb.value);
-          if (Number.isNaN(value)) continue;
-
-          await handleTrapInsert1({
-            ip,
-            varbinds: [{ oid: vb.oid, type: snmp.ObjectType[vb.type], value }],
-            category,
-            table: 'alarm_tb',
-            timestamp: getIstTimestamp(),
-          });
-        }
+  io.on('connection', (socket) => {
+    socket.on('requestPortStatusSnapshot', async () => {
+      try {
+        socket.emit('portStatusSnapshot', { devices: getPortStatusSnapshot() });
+      } catch (err) {
+        logger.error(`Could not load port status snapshot: ${err.message}`);
+        socket.emit('portStatusError', { message: 'Could not load port status snapshot' });
       }
+    });
+  });
+
+  async function pollDevice(device) {
+    const mappedType = deviceTypeMap[String(device.device_model || '')];
+    const deviceOids = require('./oids.js')[mappedType]?.eth_link;
+    if (!deviceOids || !device.ip_address) return [];
+
+    const oidToKey = new Map(Object.entries(deviceOids).map(([key, oid]) => [oid, key]));
+    const session = createSnmpSession(device.ip_address, device.community || DEFAULT_COMMUNITY);
+    session.on('error', (err) => logger.error(`SNMP session error for ${device.ip_address}: ${err.message}`));
+    try {
+      const varbinds = await snmpGet(session, [...oidToKey.keys()]);
+      const statuses = [];
+      for (const vb of varbinds || []) {
+        const portKey = oidToKey.get(vb.oid);
+        if (!portKey || snmp.isVarbindError(vb)) continue;
+        const rawValue = Buffer.isBuffer(vb.value) ? vb.value.toString('utf8') : String(vb.value);
+        const numericValue = Number(rawValue.trim());
+        if (!Number.isFinite(numericValue)) continue;
+        statuses.push({ node_id: device.id, port_key: portKey, status: numericValue === 1 ? 'up' : 'down' });
+      }
+      return statuses;
     } catch (err) {
-      logger.error(`Poll failed for ${name} (${ip}): ${err.message}`);
+      logger.error(`Port status poll failed for ${device.name} (${device.ip_address}): ${err.message}`);
+      return [];
     } finally {
       session.close();
     }
   }
 
+  async function saveChangedPortStatuses(statuses) {
+    const changes = statuses.filter(({ node_id, port_key, status }) =>
+      lastPortStatuses.get(`${node_id}:${port_key}`) !== status
+    );
+    if (changes.length === 0) return;
+
+    const client = await pool.connect();
+    let insertedAlarmRows = [];
+    try {
+      await client.query('BEGIN');
+      await client.query(`
+        UPDATE unified_alarm_tb AS alarm
+        SET "AlarmStatus" = 'CLOSED',
+            "LastReportTime" = CURRENT_TIMESTAMP,
+            "time_duration" = GREATEST(0, EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - alarm."FirstReportTime")))::TEXT
+        FROM jsonb_to_recordset($1::jsonb) AS incoming(node_id INTEGER, port_key TEXT, status TEXT)
+        JOIN hierarchical_items AS device ON device.id = incoming.node_id
+        WHERE alarm."SourceName" = device.name
+          AND alarm."AlarmID" = 'Port' || substring(incoming.port_key FROM '[0-9]+$')
+          AND alarm."AlarmStatus" = 'OPEN'
+      `, [JSON.stringify(changes)]);
+      const alarmResult = await client.query(`
+        INSERT INTO unified_alarm_tb
+        (
+          "AlarmID", "AlarmLevel", "Status", "FirstReportTime", "LastReportTime", "SourceName", "Category",
+          "Location", "Stn_Location_from", "Stn_Location_to", "IPAddress", "DeviceType", "AlarmStatus", "time_duration"
+        )
+        SELECT
+          'Port' || substring(incoming.port_key FROM '[0-9]+$'),
+          CASE WHEN incoming.status = 'down' THEN 'Critical' ELSE 'Info' END,
+          upper(incoming.status),
+          CURRENT_TIMESTAMP,
+          CURRENT_TIMESTAMP,
+          device.name,
+          'Ethernet',
+          COALESCE(device.division_name, 'N/A'),
+          'N/A',
+          'N/A',
+          COALESCE(device.ip_address, 'Unknown'),
+          COALESCE(device.device_model, 'Unknown'),
+          'OPEN',
+          '0'
+        FROM jsonb_to_recordset($1::jsonb) AS incoming(node_id INTEGER, port_key TEXT, status TEXT)
+        JOIN hierarchical_items AS device ON device.id = incoming.node_id
+        RETURNING "SourceName", "AlarmID", "Status", "FirstReportTime", "IPAddress", "DeviceType"
+      `, [JSON.stringify(changes)]);
+      insertedAlarmRows = alarmResult.rows;
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    const changedByNode = new Map();
+    for (const change of changes) {
+      lastPortStatuses.set(`${change.node_id}:${change.port_key}`, change.status);
+      const nodeId = String(change.node_id);
+      if (!changedByNode.has(nodeId)) changedByNode.set(nodeId, {});
+      changedByNode.get(nodeId)[change.port_key] = change.status;
+    }
+    for (const [nodeId, portStatus] of changedByNode) {
+      io.emit('portStatusUpdate', { nodeId, portStatus });
+    }
+    for (const alarm of insertedAlarmRows) {
+      const portNumber = Number(String(alarm.AlarmID).match(/\d+$/)?.[0]) || null;
+      io.emit('newAlarm', {
+        category: 'Ethernet',
+        alarm: {
+          id: `Ethernet-${alarm.AlarmID}-${Date.now()}`,
+          node_name: alarm.SourceName,
+          model: alarm.DeviceType,
+          port: alarm.AlarmID,
+          alarm_id: alarm.AlarmID,
+          port_number: portNumber,
+          port_status: alarm.Status,
+          category: 'Ethernet',
+          alarm_generated_time: alarm.FirstReportTime,
+          ip_address: alarm.IPAddress,
+        },
+      });
+    }
+  }
 
   async function pollAllDevices() {
-    if (pollRunning) return; // previous cycle is still busy, so skip this one
+    if (pollRunning) return;
     pollRunning = true;
     try {
-      const devices = await dbAllAsync(
-        'SELECT * FROM hierarchical_items WHERE type = ?',
-        ['device']
-      );
+      const { rows: devices } = await pool.query(`
+        SELECT id, name, ip_address, community, device_model
+        FROM hierarchical_items
+        WHERE type = 'device' AND ip_address IS NOT NULL
+          AND device_model IN ('5022', '5040', '5080')
+        ORDER BY id
+      `);
+      const statuses = [];
       for (let i = 0; i < devices.length; i += POLL_CONCURRENCY) {
-        await Promise.all(devices.slice(i, i + POLL_CONCURRENCY).map(pollDevice));
+        const batch = await Promise.all(devices.slice(i, i + POLL_CONCURRENCY).map(pollDevice));
+        statuses.push(...batch.flat());
       }
+      await saveChangedPortStatuses(statuses);
     } catch (err) {
-      logger.error(`Device polling error: ${err.message}`);
+      logger.error(`Device port status polling error: ${err.message}`);
     } finally {
       pollRunning = false;
     }
   }
 
-  function startDevicePolling() {
-    pollAllDevices(); // first run immediately
-    return setInterval(pollAllDevices, POLL_INTERVAL_MS);
+  async function startDevicePolling() {
+    if (pollTimer) return pollTimer;
+    const { rows } = await pool.query(`
+      SELECT device.id AS node_id, alarm."AlarmID", alarm."Status"
+      FROM unified_alarm_tb AS alarm
+      JOIN hierarchical_items AS device ON device.name = alarm."SourceName"
+      WHERE device.type = 'device'
+        AND alarm."AlarmID" ~* '^Port[0-9]+$'
+        AND alarm."Status" IN ('UP', 'DOWN')
+        AND alarm."AlarmStatus" = 'OPEN'
+      ORDER BY alarm."FirstReportTime" ASC, alarm."id" ASC
+    `);
+    for (const row of rows) {
+      const portNumber = String(row.AlarmID).match(/\d+$/)?.[0];
+      // pollDevice uses the eth_link object keys (eth_link1, eth_link2, ...)
+      // as port_key, so startup must seed the Map with the exact same key.
+      if (portNumber) lastPortStatuses.set(`${row.node_id}:eth_link${portNumber}`, row.Status.toLowerCase());
+    }
+    await pollAllDevices();
+    pollTimer = setInterval(pollAllDevices, POLL_INTERVAL_MS);
+    return pollTimer;
   }
+
+  return { router, startTrapListener, startDevicePolling };
 };
