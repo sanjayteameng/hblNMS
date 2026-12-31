@@ -1482,7 +1482,7 @@ console.log("Status.",Status);
           '0'
         FROM jsonb_to_recordset($1::jsonb) AS incoming(node_id INTEGER, port_key TEXT, status TEXT)
         JOIN hierarchical_items AS device ON device.id = incoming.node_id
-        RETURNING "SourceName", "AlarmID", "Status", "FirstReportTime", "IPAddress", "DeviceType"
+        RETURNING "id", "SourceName", "AlarmID", "Status", "FirstReportTime", "IPAddress", "DeviceType"
       `, [JSON.stringify(changes)]);
       insertedAlarmRows = alarmResult.rows;
       await client.query('COMMIT');
@@ -1508,7 +1508,7 @@ console.log("Status.",Status);
       io.emit('newAlarm', {
         category: 'Ethernet',
         alarm: {
-          id: `Ethernet-${alarm.AlarmID}-${Date.now()}`,
+          id: alarm.id,
           node_name: alarm.SourceName,
           model: alarm.DeviceType,
           port: alarm.AlarmID,

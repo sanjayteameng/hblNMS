@@ -22,7 +22,7 @@ const SETTINGS = {
   // Edit these values to choose the initial link state for each simulated PC.
   // Keep exactly 8 entries for .154 and 4 entries for .208 and .45.
   portStatusByLastOctet: {
-    '154': { port1: 'up', port2: 'down', port3: 'up', port4: 'down', port5: 'up', port6: 'down', port7: 'up', port8: 'down' },
+    '154': { port1: 'up', port2: 'up', port3: 'up', port4: 'down', port5: 'up', port6: 'down', port7: 'up', port8: 'down' },
     '208': { port1: 'up', port2: 'up', port3: 'up', port4: 'up' },
     '45': { port1: 'up', port2: 'up', port3: 'up', port4: 'up' },
   },

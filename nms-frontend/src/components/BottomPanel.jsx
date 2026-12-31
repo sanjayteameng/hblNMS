@@ -59,6 +59,10 @@ const normalize = (a) => {
   };
 };
 
+const portIdentity = (alarm) => (alarm.station_name && alarm.port_no
+  ? `port:${alarm.station_name}::${alarm.port_no}`
+  : `alarm:${alarm.id}`);
+
 // Server value if present, otherwise (closed or now) - generated
 const getDuration = (alarm, now) => {
   if (alarm.server_duration) return alarm.server_duration;
@@ -133,6 +137,9 @@ const BottomPanel = ({ onClose, onMinimize, onMaximize, isMaximized, panelHeight
   const [widths, setWidths] = useState(() => Object.fromEntries(COLUMNS.map((c) => [c.key, c.width])));
   const [resizing, setResizing] = useState(null);
   const resizeRef = useRef({ startX: 0, startWidth: 0 });
+  const alarmsRef = useRef([]);
+  const livePortUpdatesRef = useRef(new Map());
+  const initialLoadCompleteRef = useRef(false);
 
   const total = Object.values(widths).reduce((sum, w) => sum + w, 0);
   const tableRef = useRef(null);
@@ -197,19 +204,20 @@ const BottomPanel = ({ onClose, onMinimize, onMaximize, isMaximized, panelHeight
   // ---------- socket + initial fetch ----------
   useEffect(() => {
     const socket = io(API_BASE_URL, { withCredentials: true });
-    socket.on('connect', () => console.log('Socket connected'));
-
-    socket.on('categorizedAlarmDataUpdate', (eventData) => {
-      const list = prepare(eventData.data?.alarms || []);
-      setAlarms(list);
-      setTotalCount(eventData.data?.total || list.length);
-    });
-
-    socket.on('newAlarm', ({ alarm }) => {
+    const onNewAlarm = ({ category, alarm }) => {
+      if (String(category || alarm?.category || '').toLowerCase() !== 'ethernet' || !alarm) return;
       const updated = normalize(alarm);
-      setAlarms((prev) => [updated, ...prev.filter((a) => a.id !== updated.id)].slice(0, LIMIT));
-      setTotalCount((c) => c + 1);
-    });
+      const key = portIdentity(updated);
+      livePortUpdatesRef.current.set(key, updated);
+      const alreadyListed = alarmsRef.current.some((item) => portIdentity(item) === key);
+      const next = prepare([updated, ...alarmsRef.current.filter((item) => portIdentity(item) !== key)]);
+      alarmsRef.current = next;
+      setAlarms(next);
+      if (initialLoadCompleteRef.current && !alreadyListed) {
+        setTotalCount((count) => count + 1);
+      }
+    };
+    socket.on('newAlarm', onNewAlarm);
 
     const fetchInitial = async () => {
       try {
@@ -217,9 +225,19 @@ const BottomPanel = ({ onClose, onMinimize, onMaximize, isMaximized, panelHeight
           params: { limit: LIMIT },
           withCredentials: true,
         });
-        const list = prepare(data.alarms || []);
+        const serverRows = prepare(data.alarms || []);
+        const serverPortKeys = new Set(serverRows.map(portIdentity));
+        let mergedRows = serverRows;
+        let newlyObservedPortCount = 0;
+        for (const [key, liveAlarm] of livePortUpdatesRef.current) {
+          if (!serverPortKeys.has(key)) newlyObservedPortCount += 1;
+          mergedRows = [liveAlarm, ...mergedRows.filter((item) => portIdentity(item) !== key)];
+        }
+        const list = prepare(mergedRows);
+        alarmsRef.current = list;
+        initialLoadCompleteRef.current = true;
         setAlarms(list);
-        setTotalCount(data.total || list.length);
+        setTotalCount(Number(data.total ?? serverRows.length) + newlyObservedPortCount);
       } catch (err) {
         console.error(err);
       } finally {
@@ -229,8 +247,7 @@ const BottomPanel = ({ onClose, onMinimize, onMaximize, isMaximized, panelHeight
     fetchInitial();
 
     return () => {
-      socket.off('categorizedAlarmDataUpdate');
-      socket.off('newAlarm');
+      socket.off('newAlarm', onNewAlarm);
       socket.disconnect();
     };
   }, []);

@@ -1519,15 +1519,44 @@ router.delete(
     });
 
     router.get('/api/alarms/ethernet', authenticateToken, async (req, res) => {
-    const  category  = "io" ; //req.params;
-    const { page = 1, limit = 1000 } = req.query;
-    console.log("eth...........");
+    const requestedLimit = Number.parseInt(req.query.limit, 10) || 1000;
+    const limit = Math.min(Math.max(requestedLimit, 1), 1000);
+    let client;
     try {
-    const alarmData = await fetchCategorizedAlarms(category, parseInt(limit), parseInt(page));
-    res.status(200).json(alarmData);
+      client = await pool.connect();
+      const [alarmsResult, countResult] = await Promise.all([
+        client.query(`
+          SELECT
+            "id",
+            "SourceName" AS node_name,
+            "DeviceType" AS model,
+            "AlarmID" AS port,
+            "Status" AS port_status,
+            "Stn_Location_to" AS connected_to,
+            "Location" AS nw_ring,
+            "IPAddress" AS ip_address,
+            "FirstReportTime" AS alarm_generated_time
+          FROM unified_alarm_tb
+          WHERE "Category" = 'Ethernet' AND "AlarmStatus" = 'OPEN'
+          ORDER BY "FirstReportTime" DESC, "id" DESC
+          LIMIT $1
+        `, [limit]),
+        client.query(`
+          SELECT COUNT(*) AS total
+          FROM unified_alarm_tb
+          WHERE "Category" = 'Ethernet' AND "AlarmStatus" = 'OPEN'
+        `),
+      ]);
+      const alarms = alarmsResult.rows.map((alarm) => ({
+        ...alarm,
+        alarm_closed_time: null,
+      }));
+      res.status(200).json({ alarms, total: Number(countResult.rows[0].total) });
     } catch (error) {
-    logger.error(`Error fetching ${category} alarms: ${error.message}`);
-    res.status(500).json({ message: 'Failed to fetch alarms', error: error.message });
+      logger.error(`Error fetching open Ethernet alarms: ${error.message}`);
+      res.status(500).json({ message: 'Failed to fetch alarms', error: error.message });
+    } finally {
+      client?.release();
     }
     });
 
