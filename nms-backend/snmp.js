@@ -1366,4 +1366,96 @@ console.log("Status.",Status);
   };
 
   return { router, startTrapListener };
+
+
+  
+  // Paste inside the same module/function as startTrapListener, because it uses
+  // snmp, logger, dbAllAsync, createSnmpSession, deviceTypeMap, deviceCache,
+  // getIstTimestamp and handleTrapInsert1 from that scope.
+
+  const POLL_INTERVAL_MS = 10000;
+  const POLL_CONCURRENCY = 10;                 // devices polled at the same time
+  const POLL_CATEGORIES = ['Ethernet_traps'];  // keys in oids.js that hold port status OIDs
+  const DEFAULT_COMMUNITY = 'public';          // used if the table has no community column
+
+  let pollRunning = false;
+
+  function snmpGet(session, oidList) {
+    return new Promise((resolve, reject) => {
+      session.get(oidList, (error, varbinds) => (error ? reject(error) : resolve(varbinds)));
+    });
+  }
+
+  async function pollDevice(device) {
+    const { name, ip, device_type, device_model } = device;
+    if (!ip) return;
+
+    const oids = require('./oids.js');
+    const mappedType = deviceTypeMap[device_model] || deviceTypeMap[device_type];
+    if (!mappedType || !oids[mappedType]) {
+      logger.error(`Poll skipped for ${name} (${ip}): no OIDs for ${device_type}/${device_model}`);
+      return;
+    }
+
+    // handleTrapInsert1 reads the device details from deviceCache
+    deviceCache.set(ip, { ...deviceCache.get(ip), name, device_type, device_model });
+
+    const session = createSnmpSession(ip, device.community || DEFAULT_COMMUNITY);
+    session.on('error', (err) => logger.error(`SNMP session error for ${ip}: ${err.message}`));
+
+    try {
+      for (const category of POLL_CATEGORIES) {
+        const oidList = Object.values(oids[mappedType][category] || {});
+        if (oidList.length === 0) continue;
+
+        const varbinds = await snmpGet(session, oidList);
+
+        // One call per OID, because handleTrapInsert1 only reads varbinds[0]
+        for (const vb of varbinds) {
+          if (snmp.isVarbindError(vb)) {
+            logger.error(`Poll ${ip}: ${snmp.varbindError(vb)}`);
+            continue;
+          }
+          const value = Number(Buffer.isBuffer(vb.value) ? vb.value.toString('utf8') : vb.value);
+          if (Number.isNaN(value)) continue;
+
+          await handleTrapInsert1({
+            ip,
+            varbinds: [{ oid: vb.oid, type: snmp.ObjectType[vb.type], value }],
+            category,
+            table: 'alarm_tb',
+            timestamp: getIstTimestamp(),
+          });
+        }
+      }
+    } catch (err) {
+      logger.error(`Poll failed for ${name} (${ip}): ${err.message}`);
+    } finally {
+      session.close();
+    }
+  }
+
+
+  async function pollAllDevices() {
+    if (pollRunning) return; // previous cycle is still busy, so skip this one
+    pollRunning = true;
+    try {
+      const devices = await dbAllAsync(
+        'SELECT * FROM hierarchical_items WHERE type = ?',
+        ['device']
+      );
+      for (let i = 0; i < devices.length; i += POLL_CONCURRENCY) {
+        await Promise.all(devices.slice(i, i + POLL_CONCURRENCY).map(pollDevice));
+      }
+    } catch (err) {
+      logger.error(`Device polling error: ${err.message}`);
+    } finally {
+      pollRunning = false;
+    }
+  }
+
+  function startDevicePolling() {
+    pollAllDevices(); // first run immediately
+    return setInterval(pollAllDevices, POLL_INTERVAL_MS);
+  }
 };
