@@ -2211,21 +2211,21 @@ showDeleteModal && deleteNodeData && (
          <Item onClick={onOpenPortNaming}><Edit size={14} className="mr-2" />Port Naming</Item>
          <Item onClick={onOpenPortMapping}><Layers size={14} className="mr-2" />Port Mapping</Item>
       </Submenu>
-      <Submenu label="Config">
+      {/* <Submenu label="Config"> */}
          {/* <Item onClick={onOpenLanConfig5022}><Edit size={14} className="mr-2" />LAN Configuration 5022</Item>  */}
-      <Item onClick={onOpenRstpConfig5022}><Edit size={14} className="mr-2" />RSTP Configuration 5022</Item> 
-      <Item onClick={onOpenDatetimeConfig}><Edit size={14} className="mr-2" />Date date Configuration 5022</Item>
+      {/* <Item onClick={onOpenRstpConfig5022}><Edit size={14} className="mr-2" />RSTP Configuration 5022</Item>  */}
+      {/* <Item onClick={onOpenDatetimeConfig}><Edit size={14} className="mr-2" />Date date Configuration 5022</Item> */}
 
-      </Submenu>
+      {/* </Submenu> */}
 
       <Submenu label="Status">
                  <Item onClick={onOpenEthernetStatus5022}><Layers size={14} className="mr-2" />EthernetStatus_5022</Item>
-                  <Item onClick={onOpenEthoptcounterStatus5022}><Layers size={14} className="mr-2" />Eth and Opt Ports Counters Status 5022</Item>
-                  <Item onClick={onOpenRstpStatus5022}><Layers size={14} className="mr-2" />Rstp Status 5022</Item>
+                  {/* <Item onClick={onOpenEthoptcounterStatus5022}><Layers size={14} className="mr-2" />Eth and Opt Ports Counters Status 5022</Item> */}
+                  {/* <Item onClick={onOpenRstpStatus5022}><Layers size={14} className="mr-2" />Rstp Status 5022</Item> */}
 
       </Submenu>
 
-          <Submenu label="Maintenance">
+          {/* <Submenu label="Maintenance">
             <Item
               onClick={async ({ props }) => {
                 if (privilegeLevel == 'LP') {
@@ -2286,7 +2286,7 @@ showDeleteModal && deleteNodeData && (
               <RefreshCw size={14} className="mr-2" />
               Reset
             </Item>
-          </Submenu>
+          </Submenu> */}
 
       
       <Submenu label="Tools">
@@ -2327,22 +2327,22 @@ showDeleteModal && deleteNodeData && (
   Port Mapping
 </Item>
       </Submenu>
-      <Submenu label="Config">
+      {/* <Submenu label="Config"> */}
           {/* <Item onClick={onOpenLanConfig5022}><Edit size={14} className="mr-2" />LAN Configuration 5040</Item>  */}
-        <Item onClick={onOpenRstpConfig5022}><Edit size={14} className="mr-2" />RSTP Configuration 5040</Item> 
-        <Item onClick={onOpenDatetimeConfig}><Edit size={14} className="mr-2" />Date date Configuration 5040</Item>
+        {/* <Item onClick={onOpenRstpConfig5022}><Edit size={14} className="mr-2" />RSTP Configuration 5040</Item>  */}
+        {/* <Item onClick={onOpenDatetimeConfig}><Edit size={14} className="mr-2" />Date date Configuration 5040</Item> */}
 
-      </Submenu>
+      {/* </Submenu> */}
 
       <Submenu label="Status">   
         <Item onClick={onOpenEthernetStatus5040}><Layers size={14} className="mr-2" />EthernetStatus 5040</Item>
-        <Item onClick={onOpenEthoptcounterStatus5040}><Layers size={14} className="mr-2" />Eth and Opt Ports Counters Status 5040</Item>
-        <Item onClick={onOpenRstpStatus5040}><Layers size={14} className="mr-2" />Rstp Status 5040</Item>
+        {/* <Item onClick={onOpenEthoptcounterStatus5040}><Layers size={14} className="mr-2" />Eth and Opt Ports Counters Status 5040</Item> */}
+        {/* <Item onClick={onOpenRstpStatus5040}><Layers size={14} className="mr-2" />Rstp Status 5040</Item> */}
 
 
       </Submenu>
 
-          <Submenu label="Maintenance">
+          {/* <Submenu label="Maintenance">
             <Item
               onClick={async ({ props }) => {
                 if (privilegeLevel == 'LP') {
@@ -2403,7 +2403,7 @@ showDeleteModal && deleteNodeData && (
               <RefreshCw size={14} className="mr-2" />
               Reset
             </Item>
-          </Submenu>
+          </Submenu> */}
 
       
       <Submenu label="Tools">
@@ -2443,21 +2443,21 @@ showDeleteModal && deleteNodeData && (
   Port Mapping
 </Item>
     </Submenu>
-    <Submenu label="Config">
+    {/* <Submenu label="Config"> */}
       {/* <Item onClick={onOpenLanConfig5022}><Edit size={14} className="mr-2" />LAN Configuration _5080</Item>  */}
-      <Item onClick={onOpenRstpConfig5022}><Edit size={14} className="mr-2" />RSTP Configuration _5080</Item> 
-      <Item onClick={onOpenDatetimeConfig}><Edit size={14} className="mr-2" />Date date Configuration 5040</Item>
+      {/* <Item onClick={onOpenRstpConfig5022}><Edit size={14} className="mr-2" />RSTP Configuration _5080</Item>  */}
+      {/* <Item onClick={onOpenDatetimeConfig}><Edit size={14} className="mr-2" />Date date Configuration 5040</Item> */}
 
-    </Submenu>
+    {/* </Submenu> */}
 
     <Submenu label="Status">   
       <Item onClick={onOpenEthernetStatus5080}><Layers size={14} className="mr-2" />EthernetStatus_5080</Item>  
-        <Item onClick={onOpenEthoptcounterStatus5080}><Layers size={14} className="mr-2" />Eth and Opt Ports Counters Status 5080</Item>
-        <Item onClick={onOpenRstpStatus5080}><Layers size={14} className="mr-2" />Rstp Status 5080</Item>  
+        {/* <Item onClick={onOpenEthoptcounterStatus5080}><Layers size={14} className="mr-2" />Eth and Opt Ports Counters Status 5080</Item> */}
+        {/* <Item onClick={onOpenRstpStatus5080}><Layers size={14} className="mr-2" />Rstp Status 5080</Item>   */}
 
     </Submenu>
 
-        <Submenu label="Maintenance">
+        {/* <Submenu label="Maintenance">
           <Item
             onClick={async ({ props }) => {
               if (privilegeLevel == 'LP') {
@@ -2518,7 +2518,7 @@ showDeleteModal && deleteNodeData && (
             <RefreshCw size={14} className="mr-2" />
             Reset
           </Item>
-        </Submenu>
+        </Submenu> */}
 
 
     <Submenu label="Tools">

@@ -100,8 +100,19 @@ const NodeIcon5080 = ({ data }) => {
         >
           Teamlink 5080
         </text>
+                {/* Ethernet label */}
+<text
+  x="8"
+  y="34"
+  fontSize="4"
+  fontWeight="bold"
+  fill="#333"
+  dominantBaseline="middle"
+>
+  Eth
+</text>
     {/* Eight smaller Ethernet ports */}
-{[12, 22, 32, 42, 52, 62, 72, 82].map((x, index) => (
+{[16, 26, 36, 46, 56, 66, 76, 86].map((x, index) => (
   <g key={index} transform={`translate(${x}, 32)`}>
     <path
       d="
@@ -120,6 +131,17 @@ const NodeIcon5080 = ({ data }) => {
       strokeWidth="0.5"
       strokeLinejoin="round"
     />
+               {/* Port number */}
+    <text
+      x="3"
+      y="-2"
+      textAnchor="middle"
+      fontSize="4"
+      fontWeight="bold"
+      fill="#333"
+    >
+      {index + 1}
+    </text>
   </g>
 ))}
       </svg>

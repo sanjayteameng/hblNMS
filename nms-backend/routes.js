@@ -607,6 +607,83 @@ console.log(originalIpAddress);
 
   });
 
+// PATCH /api/hierarchical-data/:nodeId/port-names
+router.patch(
+  "/api/hierarchical-data/:nodeId/port-names",
+  authenticateToken,
+  authorizePrivilege("HP"),
+  async (req, res) => {
+    const nodeId = parseInt(req.params.nodeId, 10);
+    const {
+      input_name1, input_name2, input_name3, input_name4,
+      input_name5, input_name6, input_name7, input_name8,
+    } = req.body;
+
+    if (!nodeId || isNaN(nodeId)) {
+      return res.status(400).json({ error: "Invalid node ID" });
+    }
+
+    let client;
+    try {
+      client = await pool.connect();
+
+      const current = await client.query(
+        `SELECT id, name FROM hierarchical_items WHERE id = $1 AND type = 'device'`,
+        [nodeId]
+      );
+      if (current.rowCount === 0) {
+        return res.status(404).json({ error: "Device not found" });
+      }
+
+      const result = await client.query(
+        `UPDATE hierarchical_items SET
+          input_name1 = $1, input_name2 = $2, input_name3 = $3, input_name4 = $4,
+          input_name5 = $5, input_name6 = $6, input_name7 = $7, input_name8 = $8,
+          updated_at = CURRENT_TIMESTAMP
+         WHERE id = $9
+         RETURNING *`,
+        [
+          input_name1 ?? null,
+          input_name2 ?? null,
+          input_name3 ?? null,
+          input_name4 ?? null,
+          input_name5 ?? null,
+          input_name6 ?? null,
+          input_name7 ?? null,
+          input_name8 ?? null,
+          nodeId,
+        ]
+      );
+
+      const updatedNode = result.rows[0];
+      io.emit("nodeUpdated", updatedNode);
+
+      // optional activity log
+      await logUserActivity(pool)((req) => ({
+        action: "UPDATE_PORT_NAMES",
+        details: JSON.stringify({
+          node_id: nodeId,
+          node_name: current.rows[0].name,
+          input_names: {
+            input_name1, input_name2, input_name3, input_name4,
+            input_name5, input_name6, input_name7, input_name8,
+          },
+          username: req.user?.username,
+        }),
+      }))(req, res, () => {});
+
+      res.status(200).json({
+        message: "Port names updated successfully",
+        node: updatedNode,
+      });
+    } catch (err) {
+      logger.error(`Error updating port names for node ${nodeId}: ${err.message}`);
+      res.status(500).json({ error: "Failed to update port names", details: err.message });
+    } finally {
+      if (client) client.release();
+    }
+  }
+);
 
 router.delete(
   "/api/hierarchical-data/:nodeId",

@@ -1,5 +1,7 @@
-
 import React, { useRef, useState, useEffect } from "react";
+import axios from "axios";
+import { toast } from "react-toastify";
+import { API_BASE_URL } from '../config';
 import Draggable from "react-draggable";
 import { X, Pencil, Loader2 } from "lucide-react";
 
@@ -20,16 +22,61 @@ const PortNaming = ({
     );
 
   const [ports, setPorts] = useState(createInitialPorts);
+  const [isLoading, setIsLoading] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
+  const [hasExistingNames, setHasExistingNames] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
-  // Reset fields when a different device/modal is opened
-  useEffect(() => {
-    if (showModal) {
+useEffect(() => {
+  if (!showModal || !nodeData?.id) return;
+
+  const loadPortNames = async () => {
+    setIsLoading(true);
+
+    try {
+      const res = await axios.get(
+        `${API_BASE_URL}/api/hierarchical-data/${nodeData.id}`,
+        { withCredentials: true }
+      );
+
+      const data = res.data;
+
+      const loaded = {};
+
+      for (let i = 1; i <= portCount; i++) {
+        loaded[`port${i}`] = data[`input_name${i}`] || "";
+      }
+
+      setPorts(loaded);
+
+      // Check whether any port name already exists
+      const hasNames = Object.values(loaded).some(
+        (name) => name.trim() !== ""
+      );
+
+      setHasExistingNames(hasNames);
+
+      // If names exist, lock fields.
+      // Otherwise, keep fields editable.
+      setIsEditing(!hasNames);
+
+    } catch (err) {
+      console.error("Failed to load port names:", err);
+      toast.error("Failed to load port names");
+
+      // If loading fails, allow initial configuration
       setPorts(createInitialPorts());
-      setIsEditing(false);
+      setHasExistingNames(false);
+      setIsEditing(true);
+
+    } finally {
+      setIsLoading(false);
     }
-  }, [showModal, nodeData?.id, portCount]);
+  };
+
+  loadPortNames();
+
+}, [showModal, nodeData?.id, portCount]);
 
   const handleChange = (port, value) => {
     setPorts((prev) => ({
@@ -38,18 +85,51 @@ const PortNaming = ({
     }));
   };
 
-  const handleSave = () => {
-    setIsSaving(true);
+ const handleSave = async () => {
+  if (!nodeData?.id) {
+    toast.error("Invalid node");
+    return;
+  }
 
-    console.log("Port Configuration:", {
-      nodeId: nodeData?.id,
-      ports,
-    });
+  setIsSaving(true);
+  try {
+    const payload = {
+      input_name1: ports.port1?.trim() || null,
+      input_name2: ports.port2?.trim() || null,
+      input_name3: ports.port3?.trim() || null,
+      input_name4: ports.port4?.trim() || null,
+      input_name5: portCount >= 5 ? (ports.port5?.trim() || null) : null,
+      input_name6: portCount >= 6 ? (ports.port6?.trim() || null) : null,
+      input_name7: portCount >= 7 ? (ports.port7?.trim() || null) : null,
+      input_name8: portCount >= 8 ? (ports.port8?.trim() || null) : null,
+    };
 
+    await axios.patch(
+      `${API_BASE_URL}/api/hierarchical-data/${nodeData.id}/port-names`,
+      payload,
+      { withCredentials: true }
+    );
+
+    toast.success("Port names saved successfully");
+    setHasExistingNames(
+  Object.values(ports).some(
+    (name) => name.trim() !== ""
+  )
+);
+
+// Lock fields after saving
+setIsEditing(false);
+  } catch (err) {
+    console.error("Failed to save port names:", err);
+    const msg =
+      err.response?.data?.error ||
+      err.response?.data?.message ||
+      "Failed to save port names";
+    toast.error(msg);
+  } finally {
     setIsSaving(false);
-    closeModal();
-  };
-
+  }
+};
   if (!showModal || !nodeData) return null;
 
   return (
@@ -157,7 +237,7 @@ const PortNaming = ({
           {/* Edit */}
           <button
             onClick={() => setIsEditing(true)}
-            disabled={isEditing || isSaving}
+              disabled={!hasExistingNames || isEditing || isSaving}
             className="flex items-center gap-1.5
             px-3 py-1.5 text-[11px] font-semibold
             text-[#117F8D] border border-[#117F8D]
@@ -202,3 +282,4 @@ const PortNaming = ({
 };
 
 export default PortNaming;
+

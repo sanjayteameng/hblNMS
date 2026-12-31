@@ -1,3 +1,4 @@
+/////Edit node 
 import React, { useRef, useState, useEffect, useMemo } from 'react';
 import axios from 'axios';
 import Draggable from 'react-draggable';
@@ -321,15 +322,15 @@ const EditNodeAttributes = ({ showModal, closeModal, nodeData, setNodeData }) =>
           </div>
         )}
 
-        <div className="modal-body p-2.5 grid grid-cols-2 gap-2 min-h-[480px] relative">
+        <div className="modal-body p-2.5 grid grid-cols-2 gap-2 min-h-[280px] relative">
 {isLoading ? (
   <div className="absolute inset-0 flex items-center justify-center bg-white">
     <div className="animate-spin rounded-full h-8 w-8 border-2 border-blue-600 border-t-transparent"></div>
   </div>
 ) : (
             <>
-              <div className="col-span-2 bg-blue-50 shadow-sm rounded-md p-2.5">
-                <div className="space-y-0.5">
+              <div className="col-span-2 bg-blue-50 shadow-sm rounded-md p-2">
+                <div className="space-y-1">
                   <Field label="Node name:" name="name" value={formData.name} onChange={handleChange} highlighted={highlightedFields.includes('name')} />
 
                   <Field
@@ -356,10 +357,10 @@ const EditNodeAttributes = ({ showModal, closeModal, nodeData, setNodeData }) =>
 
                   {/* Now non-editable labels */}
                   <Field label="IP address:" name="ipAddress" value={formData.ipAddress} readOnly />
-                  <Field label="Subnet:" name="subnet" value={formData.subnet} readOnly />
+                  {/* <Field label="Subnet:" name="subnet" value={formData.subnet} readOnly />
                   <Field label="Gateway:" name="gateway" value={formData.gateway} readOnly />
 
-                  <Field label="MAC:" name="mac" value={formData.mac} readOnly />
+                  <Field label="MAC:" name="mac" value={formData.mac} readOnly /> */}
 
                   <Field
                     label="SNMP community:"
@@ -370,9 +371,9 @@ const EditNodeAttributes = ({ showModal, closeModal, nodeData, setNodeData }) =>
                     placeholder="public"
                   />
 
-                  <Field label="SNMP Contact:" name="snmpContact" value={formData.snmpContact} onChange={handleChange} />
+                  {/* <Field label="SNMP Contact:" name="snmpContact" value={formData.snmpContact} onChange={handleChange} />
                   <Field label="SNMP Location:" name="snmpLocation" value={formData.snmpLocation} onChange={handleChange} />
-                  <Field label="Systemname:" name="systemName" value={formData.systemName} onChange={handleChange} />
+                  <Field label="Systemname:" name="systemName" value={formData.systemName} onChange={handleChange} /> */}
                   <Field label="Manager IP:" name="managerIp" value={formData.managerIp} onChange={handleChange} placeholder="192.168.1.10" />
                 </div>
               </div>
