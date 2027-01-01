@@ -1452,12 +1452,12 @@ console.log("Status.",Status);
         UPDATE unified_alarm_tb AS alarm
         SET "AlarmStatus" = 'CLOSED',
             "LastReportTime" = CURRENT_TIMESTAMP,
-            "time_duration" = GREATEST(0, EXTRACT(EPOCH FROM (
-              CURRENT_TIMESTAMP - CASE
-                WHEN alarm."Status" = 'DOWN' THEN COALESCE(alarm."LastReportTime", alarm."FirstReportTime")
-                ELSE alarm."FirstReportTime"
-              END
-            )))::TEXT
+            "time_duration" = CASE
+              WHEN alarm."Status" = 'DOWN' THEN GREATEST(0, EXTRACT(EPOCH FROM (
+                CURRENT_TIMESTAMP - COALESCE(alarm."LastReportTime", alarm."FirstReportTime")
+              )))::TEXT
+              ELSE alarm."time_duration"
+            END
         FROM jsonb_to_recordset($1::jsonb) AS incoming(node_id INTEGER, port_key TEXT, status TEXT)
         JOIN hierarchical_items AS device ON device.id = incoming.node_id
         WHERE alarm."SourceName" = device.name
@@ -1474,8 +1474,16 @@ console.log("Status.",Status);
           'Port' || substring(incoming.port_key FROM '[0-9]+$'),
           CASE WHEN incoming.status = 'down' THEN 'Critical' ELSE 'Info' END,
           upper(incoming.status),
-          CURRENT_TIMESTAMP,
-          NULL,
+          CASE
+            WHEN incoming.status = 'up' AND previous_down."id" IS NULL
+              THEN TIMESTAMP '0001-01-01 00:00:00'
+            ELSE CURRENT_TIMESTAMP
+          END,
+          CASE
+            WHEN incoming.status = 'up' AND previous_down."id" IS NULL
+              THEN CURRENT_TIMESTAMP
+            ELSE NULL
+          END,
           device.name,
           'Ethernet',
           COALESCE(device.division_name, 'N/A'),
@@ -1502,7 +1510,10 @@ console.log("Status.",Status);
           LIMIT 1
         ) AS previous_down ON TRUE
         RETURNING "id", "SourceName", "AlarmID", "Status",
-          to_char("FirstReportTime", 'YYYY-MM-DD HH24:MI:SS') AS "FirstReportTime",
+          CASE
+            WHEN "FirstReportTime" = TIMESTAMP '0001-01-01 00:00:00' THEN NULL
+            ELSE to_char("FirstReportTime", 'YYYY-MM-DD HH24:MI:SS')
+          END AS "FirstReportTime",
           to_char("LastReportTime", 'YYYY-MM-DD HH24:MI:SS') AS "LastReportTime",
           "time_duration", "IPAddress", "DeviceType"
       `, [JSON.stringify(changes)]);

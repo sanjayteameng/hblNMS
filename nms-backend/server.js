@@ -370,6 +370,9 @@ if (isMacAuthorized) {
       );
       `);
 
+      // Recreate the procedure so the sentinel is excluded from age checks.
+      await client.query(`DROP PROCEDURE IF EXISTS archive_all_alarms();`);
+
       await client.query(`
         DO $$
         BEGIN
@@ -439,12 +442,18 @@ if (isMacAuthorized) {
                 NOW()
 
                 FROM unified_alarm_tb
-                WHERE "FirstReportTime" < NOW() - INTERVAL '365 days';
+                WHERE COALESCE(
+                  NULLIF("FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'),
+                  "LastReportTime"
+                ) < NOW() - INTERVAL '365 days';
 
                 GET DIAGNOSTICS archived_count = ROW_COUNT;
 
                 DELETE FROM unified_alarm_tb
-                WHERE "FirstReportTime" < NOW() - INTERVAL '365 days';
+                WHERE COALESCE(
+                  NULLIF("FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'),
+                  "LastReportTime"
+                ) < NOW() - INTERVAL '365 days';
 
                 RAISE NOTICE
                   'Archived % old alarms from unified_alarm_tb.',
@@ -507,7 +516,10 @@ if (isMacAuthorized) {
                   "time_duration",
                   NOW()
                   FROM unified_alarm_tb
-                  ORDER BY "FirstReportTime" ASC
+                  ORDER BY COALESCE(
+                    NULLIF("FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'),
+                    "LastReportTime"
+                  ) ASC NULLS FIRST
                   LIMIT excess_count;
 
 
@@ -515,7 +527,10 @@ if (isMacAuthorized) {
                   WHERE "id" IN (
                     SELECT "id"
                     FROM unified_alarm_tb
-                    ORDER BY "FirstReportTime" ASC
+                    ORDER BY COALESCE(
+                      NULLIF("FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'),
+                      "LastReportTime"
+                    ) ASC NULLS FIRST
                     LIMIT excess_count
                   );
 

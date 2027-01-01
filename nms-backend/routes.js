@@ -2046,6 +2046,9 @@ if (nodeName) {
             COALESCE(location.name, 'N/A') AS nw_ring,
             "IPAddress" AS ip_address,
             CASE
+              WHEN alarm."Status" = 'UP'
+                AND alarm."FirstReportTime" = TIMESTAMP '0001-01-01 00:00:00'
+                THEN NULL::text
               WHEN alarm."Status" = 'UP' AND previous_down."LastReportTime" IS NOT NULL
                 THEN COALESCE(
                   to_char(previous_up."LastReportTime", 'YYYY-MM-DD HH24:MI:SS'),
@@ -2058,6 +2061,9 @@ if (nodeName) {
               ELSE to_char(alarm."FirstReportTime", 'YYYY-MM-DD HH24:MI:SS')
             END AS alarm_generated_time,
             CASE
+              WHEN alarm."Status" = 'UP'
+                AND alarm."FirstReportTime" = TIMESTAMP '0001-01-01 00:00:00'
+                THEN to_char(alarm."LastReportTime", 'YYYY-MM-DD HH24:MI:SS')
               WHEN alarm."Status" = 'UP' AND previous_down."LastReportTime" IS NOT NULL
                 THEN to_char(previous_down."LastReportTime", 'YYYY-MM-DD HH24:MI:SS')
               ELSE NULL::text
@@ -2098,6 +2104,9 @@ if (nodeName) {
           ) AS previous_up ON TRUE
           WHERE alarm."Category" = 'Ethernet' AND alarm."AlarmStatus" = 'OPEN'
           ORDER BY CASE
+            WHEN alarm."Status" = 'UP'
+              AND alarm."FirstReportTime" = TIMESTAMP '0001-01-01 00:00:00'
+              THEN alarm."LastReportTime"
             WHEN alarm."Status" = 'DOWN'
               AND alarm."time_duration" = 'N/A'
               AND alarm."LastReportTime" IS NOT NULL
@@ -3067,7 +3076,9 @@ if (nodeName) {
       const archiveTable = 'unified_alarm_tb_archive';   // create this table if it doesn't exist
 
       // 4. Build dynamic WHERE clause
-      let whereClause = ` WHERE "FirstReportTime" BETWEEN $1 AND $2`;
+      let whereClause = ` WHERE COALESCE(
+        NULLIF("FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'), "LastReportTime"
+      ) BETWEEN $1 AND $2`;
       const params = [fromDate, toDate];
       let paramIndex = 3;
 
@@ -3220,7 +3231,12 @@ if (nodeName) {
             let idx = 1;
 
             if (name) { delQuery += ` AND LOWER("SourceName") = LOWER($${idx++})`; params.push(name); }
-            if (fromDate && toDate) { delQuery += ` AND "FirstReportTime" BETWEEN $${idx++} AND $${idx++}`; params.push(fromDate, toDate); }
+            if (fromDate && toDate) {
+              delQuery += ` AND COALESCE(
+                NULLIF("FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'), "LastReportTime"
+              ) BETWEEN $${idx++} AND $${idx++}`;
+              params.push(fromDate, toDate);
+            }
 
             const resDel = await client.query(delQuery, params);
             totalDeletedCount += resDel.rowCount;
@@ -3309,7 +3325,9 @@ if (nodeName) {
       }
 
       if (fromDate && toDate) {
-        whereClause += ` AND "FirstReportTime" BETWEEN $${idx++} AND $${idx++}`;
+        whereClause += ` AND COALESCE(
+          NULLIF("FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'), "LastReportTime"
+        ) BETWEEN $${idx++} AND $${idx++}`;
         params.push(fromDate, toDate);
       }
 
@@ -3774,7 +3792,9 @@ if (nodeName) {
         }
 
         if (fromDate && toDate) {
-          whereClause += ` AND "FirstReportTime" BETWEEN $${paramIndex++} AND $${paramIndex++}`;
+          whereClause += ` AND COALESCE(
+            NULLIF("FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'), "LastReportTime"
+          ) BETWEEN $${paramIndex++} AND $${paramIndex++}`;
           params.push(fromDate, toDate);
         }
 
