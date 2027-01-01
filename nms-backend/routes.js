@@ -685,6 +685,264 @@ router.patch(
   }
 );
 
+// GET /api/hierarchical-data/:nodeId/port-mapping
+// Returns current node outputs + all other devices with their input ports
+router.get(
+  "/api/hierarchical-data/:nodeId/port-mapping",
+  authenticateToken,
+  async (req, res) => {
+    const nodeId = parseInt(req.params.nodeId, 10);
+
+    if (!nodeId || isNaN(nodeId)) {
+      return res.status(400).json({ error: "Invalid node ID" });
+    }
+
+    let client;
+    try {
+      client = await pool.connect();
+
+      // 1. Current node (the one whose Port Mapping window is open)
+      const currentResult = await client.query(
+        `SELECT
+           id, name, type, device_type, device_model,
+           output_name1, output_name2, output_name3, output_name4,
+           output_name5, output_name6, output_name7, output_name8
+         FROM hierarchical_items
+         WHERE id = $1 AND type = 'device'`,
+        [nodeId]
+      );
+
+      if (currentResult.rowCount === 0) {
+        return res.status(404).json({ error: "Device not found" });
+      }
+
+      const currentNode = currentResult.rows[0];
+
+      // 2. All other devices (for Select Node dropdown)
+      const remoteResult = await client.query(
+        `SELECT
+           id, name, device_type, device_model,
+           input_name1, input_name2, input_name3, input_name4,
+           input_name5, input_name6, input_name7, input_name8
+         FROM hierarchical_items
+         WHERE type = 'device' AND id != $1
+         ORDER BY name`,
+        [nodeId]
+      );
+
+      // Build ports array from input_name1..8 (only non-empty)
+      const remoteNodes = remoteResult.rows.map((row) => {
+        const ports = [];
+        for (let i = 1; i <= 8; i++) {
+          const name = row[`input_name${i}`];
+          if (name != null && String(name).trim() !== "") {
+            ports.push({
+              id: String(i),          // stable id
+              name: String(name).trim(),
+            });
+          }
+        }
+        return {
+          id: row.id,
+          name: row.name,
+          device_type: row.device_type,
+          device_model: row.device_model,
+          ports,
+        };
+      });
+
+      // 3. Parse existing output_name* → initial mappings for UI
+      // Format expected: "NodeName-PortName" (e.g. "5022-hsc-1")
+      const outputNames = [
+        currentNode.output_name1,
+        currentNode.output_name2,
+        currentNode.output_name3,
+        currentNode.output_name4,
+        currentNode.output_name5,
+        currentNode.output_name6,
+        currentNode.output_name7,
+        currentNode.output_name8,
+      ];
+
+      const mappings = outputNames.map((combo) => {
+        if (!combo || String(combo).trim() === "") {
+          return { nodeId: "", portId: "", combination: null };
+        }
+
+        const value = String(combo).trim();
+
+        // Find remote node whose name is a prefix of the combination
+        // Prefer longest matching name (handles names that might contain '-')
+        let matchedNode = null;
+        let portName = null;
+
+        for (const node of remoteNodes) {
+          const prefix = node.name + "-";
+          if (value.startsWith(prefix)) {
+            if (!matchedNode || node.name.length > matchedNode.name.length) {
+              matchedNode = node;
+              portName = value.slice(prefix.length);
+            }
+          }
+        }
+
+        if (!matchedNode || !portName) {
+          // Could not parse → leave empty (UI shows nothing selected)
+          return { nodeId: "", portId: "", combination: value };
+        }
+
+        const matchedPort = matchedNode.ports.find(
+          (p) => p.name === portName
+        );
+
+        return {
+          nodeId: String(matchedNode.id),
+          portId: matchedPort ? matchedPort.id : "",
+          combination: value,
+        };
+      });
+
+      res.status(200).json({
+        currentNode: {
+          id: currentNode.id,
+          name: currentNode.name,
+          device_type: currentNode.device_type,
+          device_model: currentNode.device_model,
+          output_name1: currentNode.output_name1,
+          output_name2: currentNode.output_name2,
+          output_name3: currentNode.output_name3,
+          output_name4: currentNode.output_name4,
+          output_name5: currentNode.output_name5,
+          output_name6: currentNode.output_name6,
+          output_name7: currentNode.output_name7,
+          output_name8: currentNode.output_name8,
+        },
+        remoteNodes,
+        mappings, // index 0 = PORT 1, etc.
+      });
+    } catch (err) {
+      logger.error(
+        `Error fetching port-mapping for node ${nodeId}: ${err.message}`
+      );
+      res.status(500).json({
+        error: "Failed to fetch port mapping data",
+        details: err.message,
+      });
+    } finally {
+      if (client) client.release();
+    }
+  }
+);
+// PATCH /api/hierarchical-data/:nodeId/port-mapping
+// Body: { output_name1, output_name2, ... output_name8 }
+// Only updates output_name* of the opened node
+router.patch(
+  "/api/hierarchical-data/:nodeId/port-mapping",
+  authenticateToken,
+  authorizePrivilege("HP"),
+  async (req, res) => {
+    const nodeId = parseInt(req.params.nodeId, 10);
+
+    if (!nodeId || isNaN(nodeId)) {
+      return res.status(400).json({ error: "Invalid node ID" });
+    }
+
+    const {
+      output_name1 = null,
+      output_name2 = null,
+      output_name3 = null,
+      output_name4 = null,
+      output_name5 = null,
+      output_name6 = null,
+      output_name7 = null,
+      output_name8 = null,
+    } = req.body;
+
+    // Normalize empty strings → null
+    const normalize = (v) =>
+      v == null || String(v).trim() === "" ? null : String(v).trim();
+
+    const values = [
+      normalize(output_name1),
+      normalize(output_name2),
+      normalize(output_name3),
+      normalize(output_name4),
+      normalize(output_name5),
+      normalize(output_name6),
+      normalize(output_name7),
+      normalize(output_name8),
+    ];
+
+    let client;
+    try {
+      client = await pool.connect();
+
+      const current = await client.query(
+        `SELECT id, name FROM hierarchical_items
+         WHERE id = $1 AND type = 'device'`,
+        [nodeId]
+      );
+
+      if (current.rowCount === 0) {
+        return res.status(404).json({ error: "Device not found" });
+      }
+
+      const result = await client.query(
+        `UPDATE hierarchical_items SET
+           output_name1 = $1,
+           output_name2 = $2,
+           output_name3 = $3,
+           output_name4 = $4,
+           output_name5 = $5,
+           output_name6 = $6,
+           output_name7 = $7,
+           output_name8 = $8,
+           updated_at = CURRENT_TIMESTAMP
+         WHERE id = $9
+         RETURNING *`,
+        [...values, nodeId]
+      );
+
+      const updatedNode = result.rows[0];
+      io.emit("nodeUpdated", updatedNode);
+
+      // Activity log (same style as port-names)
+      await logUserActivity(pool)((req) => ({
+        action: "UPDATE_PORT_MAPPING",
+        details: JSON.stringify({
+          node_id: nodeId,
+          node_name: current.rows[0].name,
+          output_names: {
+            output_name1: values[0],
+            output_name2: values[1],
+            output_name3: values[2],
+            output_name4: values[3],
+            output_name5: values[4],
+            output_name6: values[5],
+            output_name7: values[6],
+            output_name8: values[7],
+          },
+          username: req.user?.username,
+        }),
+      }))(req, res, () => {});
+
+      res.status(200).json({
+        message: "Port mapping updated successfully",
+        node: updatedNode,
+      });
+    } catch (err) {
+      logger.error(
+        `Error updating port mapping for node ${nodeId}: ${err.message}`
+      );
+      res.status(500).json({
+        error: "Failed to update port mapping",
+        details: err.message,
+      });
+    } finally {
+      if (client) client.release();
+    }
+  }
+);
 router.delete(
   "/api/hierarchical-data/:nodeId",
   authenticateToken,
