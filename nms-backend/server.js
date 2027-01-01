@@ -266,7 +266,6 @@ if (isMacAuthorized) {
           "id" SERIAL PRIMARY KEY,
           "Name" TEXT NOT NULL,
           "IpAddress" TEXT NOT NULL,
-          "AlarmName" TEXT NOT NULL,
           "port1_device" TEXT,
           "port2_device" TEXT,
           "port3_device" TEXT,

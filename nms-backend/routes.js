@@ -196,6 +196,30 @@ module.exports = (pool, io, authenticateToken, authorizePrivilege, restrictToAdm
  
         console.log(newNode);
 
+       // ===== SEED connecting_tb (add this) =====
+if (newNode.name && newNode.ip_address) {
+  const exists = await client.query(
+    `SELECT id FROM connecting_tb WHERE "Name" = $1 LIMIT 1`,
+    [newNode.name]
+  );
+  if (exists.rowCount === 0) {
+    await client.query(
+      `INSERT INTO connecting_tb (
+         "Name", "IpAddress",
+         port1_device, port2_device, port3_device, port4_device,
+         port5_device, port6_device, port7_device, port8_device,
+         port1_no, port2_no, port3_no, port4_no,
+         port5_no, port6_no, port7_no, port8_no
+       ) VALUES (
+         $1, $2,
+         NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+         NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+       )`,
+      [newNode.name, newNode.ip_address]
+    );
+  }
+}
+// ===== end seed =====
 
         // const ioCount = device_type === "FNMUX FIELD UNIT" ? 64 : device_type === "FNMUX CENTRAL UNIT" ? 256 : 0;
         // if (ioCount > 0 && station_primary_id) {
@@ -834,8 +858,8 @@ router.get(
   }
 );
 // PATCH /api/hierarchical-data/:nodeId/port-mapping
-// Body: { output_name1, output_name2, ... output_name8 }
-// Only updates output_name* of the opened node
+// Body: { output_name1 ... output_name8 }  (unchanged – same as frontend)
+// Also writes structured mapping into connecting_tb (portN_device / portN_no)
 router.patch(
   "/api/hierarchical-data/:nodeId/port-mapping",
   authenticateToken,
@@ -858,11 +882,10 @@ router.patch(
       output_name8 = null,
     } = req.body;
 
-    // Normalize empty strings → null
     const normalize = (v) =>
       v == null || String(v).trim() === "" ? null : String(v).trim();
 
-    const values = [
+    const outputValues = [
       normalize(output_name1),
       normalize(output_name2),
       normalize(output_name3),
@@ -876,17 +899,25 @@ router.patch(
     let client;
     try {
       client = await pool.connect();
+      await client.query("BEGIN");
 
+      // A: load name + ip_address (and confirm device)
       const current = await client.query(
-        `SELECT id, name FROM hierarchical_items
+        `SELECT id, name, ip_address
+         FROM hierarchical_items
          WHERE id = $1 AND type = 'device'`,
         [nodeId]
       );
 
       if (current.rowCount === 0) {
+        await client.query("ROLLBACK");
         return res.status(404).json({ error: "Device not found" });
       }
 
+      const localName = current.rows[0].name;
+      const localIp = current.rows[0].ip_address;
+
+      // C: keep existing product behavior – update hierarchical_items.output_name*
       const result = await client.query(
         `UPDATE hierarchical_items SET
            output_name1 = $1,
@@ -900,28 +931,158 @@ router.patch(
            updated_at = CURRENT_TIMESTAMP
          WHERE id = $9
          RETURNING *`,
-        [...values, nodeId]
+        [...outputValues, nodeId]
       );
 
       const updatedNode = result.rows[0];
+
+      // D: load remote devices (name + input_name1..8) for parsing
+      const remoteResult = await client.query(
+        `SELECT
+           id, name,
+           input_name1, input_name2, input_name3, input_name4,
+           input_name5, input_name6, input_name7, input_name8
+         FROM hierarchical_items
+         WHERE type = 'device' AND id != $1`,
+        [nodeId]
+      );
+      const remoteNodes = remoteResult.rows;
+
+      // Parse "RemoteName-PortLabel" → { deviceName, portNo }  (portNo = "1".."8")
+      // Same idea as GET: prefer longest matching device name prefix
+      const parseCombination = (combo) => {
+        if (!combo) return { deviceName: null, portNo: null };
+
+        const value = String(combo).trim();
+        let matchedNode = null;
+        let portLabel = null;
+
+        for (const node of remoteNodes) {
+          const prefix = node.name + "-";
+          if (value.startsWith(prefix)) {
+            if (!matchedNode || node.name.length > matchedNode.name.length) {
+              matchedNode = node;
+              portLabel = value.slice(prefix.length);
+            }
+          }
+        }
+
+        if (!matchedNode || portLabel == null || portLabel === "") {
+          return { deviceName: null, portNo: null };
+        }
+
+        // Match port label against input_name1..8 → port index "1".."8"
+        let portNo = null;
+        for (let i = 1; i <= 8; i++) {
+          const label = matchedNode[`input_name${i}`];
+          if (
+            label != null &&
+            String(label).trim() !== "" &&
+            String(label).trim() === portLabel
+          ) {
+            portNo = String(i);
+            break;
+          }
+        }
+
+        // Fallback: if label is literally "port1" / "1" etc., still try index
+        if (!portNo) {
+          const m = portLabel.match(/^(?:port)?(\d+)$/i);
+          if (m) {
+            const n = parseInt(m[1], 10);
+            if (n >= 1 && n <= 8) portNo = String(n);
+          }
+        }
+
+        return {
+          deviceName: matchedNode.name,
+          portNo,
+        };
+      };
+
+      // Build port1_device..port8_no from the 8 combinations
+      const portDevice = [];
+      const portNo = [];
+      for (let i = 0; i < 8; i++) {
+        const { deviceName, portNo: pNo } = parseCombination(outputValues[i]);
+        portDevice.push(deviceName);
+        portNo.push(pNo);
+      }
+
+      // E: upsert connecting_tb for this local device (keyed by Name)
+      // Schema: Name, IpAddress, port1_device..port8_device, port1_no..port8_no
+      if (localName) {
+        const existing = await client.query(
+          `SELECT id FROM connecting_tb WHERE "Name" = $1 LIMIT 1`,
+          [localName]
+        );
+
+        if (existing.rowCount === 0) {
+          // Insert only when we have an IP if IpAddress is NOT NULL; use empty string only if you accept it
+          const ipForInsert =
+            localIp != null && String(localIp).trim() !== ""
+              ? String(localIp).trim()
+              : "";
+
+          await client.query(
+            `INSERT INTO connecting_tb (
+               "Name", "IpAddress",
+               port1_device, port2_device, port3_device, port4_device,
+               port5_device, port6_device, port7_device, port8_device,
+               port1_no, port2_no, port3_no, port4_no,
+               port5_no, port6_no, port7_no, port8_no
+             ) VALUES (
+               $1, $2,
+               $3, $4, $5, $6, $7, $8, $9, $10,
+               $11, $12, $13, $14, $15, $16, $17, $18
+             )`,
+            [
+              localName,
+              ipForInsert,
+              ...portDevice,
+              ...portNo,
+            ]
+          );
+        } else {
+          await client.query(
+            `UPDATE connecting_tb SET
+               "IpAddress" = COALESCE(NULLIF($1, ''), "IpAddress"),
+               port1_device = $2, port2_device = $3, port3_device = $4, port4_device = $5,
+               port5_device = $6, port6_device = $7, port7_device = $8, port8_device = $9,
+               port1_no = $10, port2_no = $11, port3_no = $12, port4_no = $13,
+               port5_no = $14, port6_no = $15, port7_no = $16, port8_no = $17
+             WHERE "Name" = $18`,
+            [
+              localIp != null ? String(localIp).trim() : "",
+              ...portDevice,
+              ...portNo,
+              localName,
+            ]
+          );
+        }
+      }
+
+      await client.query("COMMIT");
+
+      // F: same emit + activity log as before
       io.emit("nodeUpdated", updatedNode);
 
-      // Activity log (same style as port-names)
       await logUserActivity(pool)((req) => ({
         action: "UPDATE_PORT_MAPPING",
         details: JSON.stringify({
           node_id: nodeId,
-          node_name: current.rows[0].name,
+          node_name: localName,
           output_names: {
-            output_name1: values[0],
-            output_name2: values[1],
-            output_name3: values[2],
-            output_name4: values[3],
-            output_name5: values[4],
-            output_name6: values[5],
-            output_name7: values[6],
-            output_name8: values[7],
+            output_name1: outputValues[0],
+            output_name2: outputValues[1],
+            output_name3: outputValues[2],
+            output_name4: outputValues[3],
+            output_name5: outputValues[4],
+            output_name6: outputValues[5],
+            output_name7: outputValues[6],
+            output_name8: outputValues[7],
           },
+          connecting_updated: true,
           username: req.user?.username,
         }),
       }))(req, res, () => {});
@@ -931,6 +1092,11 @@ router.patch(
         node: updatedNode,
       });
     } catch (err) {
+      if (client) {
+        try {
+          await client.query("ROLLBACK");
+        } catch (_) {}
+      }
       logger.error(
         `Error updating port mapping for node ${nodeId}: ${err.message}`
       );
@@ -943,6 +1109,8 @@ router.patch(
     }
   }
 );
+
+
 router.delete(
   "/api/hierarchical-data/:nodeId",
   authenticateToken,
@@ -1216,6 +1384,13 @@ router.delete(
           error: "Node not found or already deleted",
         });
       }
+      // ===== DELETE connecting_tb row  =====
+if (nodeName) {
+  await client.query(
+    `DELETE FROM connecting_tb WHERE "Name" = $1`,
+    [nodeName]
+  );
+}
 
       // ============================================================
       // COMMIT TRANSACTION
