@@ -1862,13 +1862,13 @@ router.delete(
       const [alarmsResult, countResult] = await Promise.all([
         client.query(`
           SELECT
-            "id",
+            alarm."id",
             "SourceName" AS node_name,
             "DeviceType" AS model,
             "AlarmID" AS port,
             "Status" AS port_status,
             "Stn_Location_to" AS connected_to,
-            "Location" AS nw_ring,
+            COALESCE(location.name, 'N/A') AS nw_ring,
             "IPAddress" AS ip_address,
             CASE
               WHEN alarm."Status" = 'UP' AND previous_down."LastReportTime" IS NOT NULL
@@ -1893,6 +1893,10 @@ router.delete(
               ELSE alarm."time_duration"
             END AS alarm_duration_time
           FROM unified_alarm_tb AS alarm
+          LEFT JOIN hierarchical_items AS device
+            ON device.name = alarm."SourceName" AND device.type = 'device'
+          LEFT JOIN hierarchical_items AS location
+            ON location.id = device.parent_id AND location.type = 'location'
           LEFT JOIN LATERAL (
             SELECT prior."FirstReportTime", prior."LastReportTime", prior."time_duration"
             FROM unified_alarm_tb AS prior
@@ -1941,6 +1945,7 @@ router.delete(
       client?.release();
     }
     });
+
 
     async function fetchCategorizedAlarms(category, limit = 1000, page = 1) {
     const offset = (page - 1) * limit;   

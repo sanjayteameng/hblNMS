@@ -118,7 +118,20 @@ const Row = ({ index, style, data }) => {
     if (key === 's_no') return alarm.s_no ?? index + 1;
     if (key === 'port_status') return <StatusBadge status={alarm.port_status} />;
     if (key === 'duration') return getDuration(alarm);
-    if (key === 'alarm_closed_time') return alarm.alarm_closed_time ?? '';
+    if (key === 'alarm_closed_time') {
+      const isDown = String(alarm.port_status ?? '').trim().toLowerCase() === 'down';
+      if (isDown && (alarm.alarm_closed_time === null || alarm.alarm_closed_time === undefined || alarm.alarm_closed_time === '')) {
+        return (
+          <span
+            className="inline-block whitespace-nowrap rounded bg-amber-100 px-1.5 text-[12px] font-medium text-amber-800"
+            title="This DOWN alarm is still open"
+          >
+            Awaiting recovery
+          </span>
+        );
+      }
+      return alarm.alarm_closed_time ?? '';
+    }
     return alarm[key] ?? 'N/A';
   };
 
@@ -127,7 +140,7 @@ const Row = ({ index, style, data }) => {
       {COLUMNS.map(({ key }) => (
         <div
           key={key}
-          className="px-3 py-0.5 truncate border-r border-gray-200 shrink-0"
+          className={`${key === 'alarm_closed_time' ? 'px-1' : 'px-3'} py-0.5 truncate border-r border-gray-200 shrink-0`}
           style={{ width: toShare(data.widths[key], data.total) }}
         >
           {renderCell(key)}
