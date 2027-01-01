@@ -33,14 +33,25 @@ const toMs = (value) => {
   return Number.isNaN(ms) ? null : ms;
 };
 
-// yyyy-MM-dd HH:mm:ss (UTC)
-const formatTime = (ms) =>
-  ms === null ? null : new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
+// Preserve the database's timezone-free timestamp text instead of converting
+// it through UTC in the browser.
+const formatTime = (value, ms) => {
+  if (typeof value === 'string') {
+    const timestamp = value.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})/);
+    if (timestamp) return `${timestamp[1]} ${timestamp[2]}`;
+  }
+  if (ms === null) return null;
+  const date = new Date(ms);
+  const pad = (part) => String(part).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+};
 
 // Accepts either the API's field names or the WPF binding names
 const normalize = (a) => {
-  const generatedMs = toMs(pick(a.alarm_generated_time, a.timestamp));
-  const closedMs = toMs(a.alarm_closed_time);
+  const generatedValue = pick(a.alarm_generated_time, a.timestamp);
+  const closedValue = a.alarm_closed_time;
+  const generatedMs = toMs(generatedValue);
+  const closedMs = toMs(closedValue);
   return {
     id: a.id,
     s_no: pick(a.S_No, a.s_no, a.SNo),
@@ -51,23 +62,20 @@ const normalize = (a) => {
     connected_to: pick(a.To_STN_Location, a.to_stn_location, a.connected_to),
     nw_ring: pick(a.NW_Ring, a.nw_ring),
     ip_address: pick(a.IP_Address, a.ip_address),
-    alarm_generated_time: formatTime(generatedMs),
-    alarm_closed_time: formatTime(closedMs),
-    server_duration: pick(a.alarm_duration, a.Alarm_Duration),
+    alarm_generated_time: formatTime(generatedValue, generatedMs),
+    alarm_closed_time: formatTime(closedValue, closedMs),
+    server_duration: pick(a.alarm_duration_time, a.time_duration, a.alarm_duration, a.Alarm_Duration),
     generatedMs,
     closedMs,
   };
 };
 
-const portIdentity = (alarm) => (alarm.station_name && alarm.port_no
-  ? `port:${alarm.station_name}::${alarm.port_no}`
-  : `alarm:${alarm.id}`);
-
-// Server value if present, otherwise (closed or now) - generated
-const getDuration = (alarm, now) => {
-  if (alarm.server_duration) return alarm.server_duration;
-  if (alarm.generatedMs === null) return 'N/A';
-  const total = Math.max(0, Math.floor(((alarm.closedMs ?? now) - alarm.generatedMs) / 1000));
+// The stored value is seconds; display that value without ticking a timer.
+const getDuration = (alarm) => {
+  if (alarm.server_duration === undefined || alarm.server_duration === null || alarm.server_duration === '') return 'N/A';
+  if (String(alarm.server_duration).toUpperCase() === 'N/A') return 'N/A';
+  const total = Math.max(0, Math.floor(Number(alarm.server_duration)));
+  if (!Number.isFinite(total)) return alarm.server_duration;
   const parts = [
     Math.floor(total / 86400),
     Math.floor(total / 3600) % 24,
@@ -109,7 +117,8 @@ const Row = ({ index, style, data }) => {
   const renderCell = (key) => {
     if (key === 's_no') return alarm.s_no ?? index + 1;
     if (key === 'port_status') return <StatusBadge status={alarm.port_status} />;
-    if (key === 'duration') return getDuration(alarm, data.now);
+    if (key === 'duration') return getDuration(alarm);
+    if (key === 'alarm_closed_time') return alarm.alarm_closed_time ?? '';
     return alarm[key] ?? 'N/A';
   };
 
@@ -132,14 +141,11 @@ const BottomPanel = ({ onClose, onMinimize, onMaximize, isMaximized, panelHeight
   const [alarms, setAlarms] = useState([]);
   const [totalCount, setTotalCount] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
-  const [now, setNow] = useState(Date.now());
   const [sortConfig, setSortConfig] = useState({ key: 'alarm_generated_time', direction: 'desc' });
   const [widths, setWidths] = useState(() => Object.fromEntries(COLUMNS.map((c) => [c.key, c.width])));
   const [resizing, setResizing] = useState(null);
   const resizeRef = useRef({ startX: 0, startWidth: 0 });
-  const alarmsRef = useRef([]);
-  const livePortUpdatesRef = useRef(new Map());
-  const initialLoadCompleteRef = useRef(false);
+  const alarmFetchVersionRef = useRef(0);
 
   const total = Object.values(widths).reduce((sum, w) => sum + w, 0);
   const tableRef = useRef(null);
@@ -156,9 +162,7 @@ const BottomPanel = ({ onClose, onMinimize, onMaximize, isMaximized, panelHeight
     const value = (a) => {
       if (key === 'alarm_generated_time') return a.generatedMs ?? 0;
       if (key === 'alarm_closed_time') return a.closedMs ?? 0;
-      if (key === 'duration') {
-        return a.generatedMs === null ? 0 : (a.closedMs ?? Date.now()) - a.generatedMs;
-      }
+      if (key === 'duration') return a.server_duration ?? '';
       return a[key] ?? '';
     };
     const sign = direction === 'asc' ? 1 : -1;
@@ -166,12 +170,6 @@ const BottomPanel = ({ onClose, onMinimize, onMaximize, isMaximized, panelHeight
       (a, b) => sign * String(value(a)).localeCompare(String(value(b)), undefined, { numeric: true })
     );
   }, [alarms, sortConfig]);
-
-  // ---------- live duration ----------
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
 
   // ---------- column resize ----------
   const startResizing = (e, key) => {
@@ -204,49 +202,33 @@ const BottomPanel = ({ onClose, onMinimize, onMaximize, isMaximized, panelHeight
   // ---------- socket + initial fetch ----------
   useEffect(() => {
     const socket = io(API_BASE_URL, { withCredentials: true });
-    const onNewAlarm = ({ category, alarm }) => {
-      if (String(category || alarm?.category || '').toLowerCase() !== 'ethernet' || !alarm) return;
-      const updated = normalize(alarm);
-      const key = portIdentity(updated);
-      livePortUpdatesRef.current.set(key, updated);
-      const alreadyListed = alarmsRef.current.some((item) => portIdentity(item) === key);
-      const next = prepare([updated, ...alarmsRef.current.filter((item) => portIdentity(item) !== key)]);
-      alarmsRef.current = next;
-      setAlarms(next);
-      if (initialLoadCompleteRef.current && !alreadyListed) {
-        setTotalCount((count) => count + 1);
-      }
-    };
-    socket.on('newAlarm', onNewAlarm);
-
-    const fetchInitial = async () => {
+    let active = true;
+    const fetchAlarms = async () => {
+      const fetchVersion = ++alarmFetchVersionRef.current;
       try {
         const { data } = await axios.get(`${API_BASE_URL}/api/alarms/ethernet`, {
           params: { limit: LIMIT },
           withCredentials: true,
         });
-        const serverRows = prepare(data.alarms || []);
-        const serverPortKeys = new Set(serverRows.map(portIdentity));
-        let mergedRows = serverRows;
-        let newlyObservedPortCount = 0;
-        for (const [key, liveAlarm] of livePortUpdatesRef.current) {
-          if (!serverPortKeys.has(key)) newlyObservedPortCount += 1;
-          mergedRows = [liveAlarm, ...mergedRows.filter((item) => portIdentity(item) !== key)];
-        }
-        const list = prepare(mergedRows);
-        alarmsRef.current = list;
-        initialLoadCompleteRef.current = true;
-        setAlarms(list);
-        setTotalCount(Number(data.total ?? serverRows.length) + newlyObservedPortCount);
+        if (!active || fetchVersion !== alarmFetchVersionRef.current) return;
+        setAlarms(prepare(data.alarms || []));
+        setTotalCount(Number(data.total ?? data.alarms?.length ?? 0));
       } catch (err) {
-        console.error(err);
+        if (active && fetchVersion === alarmFetchVersionRef.current) console.error(err);
       } finally {
-        setIsLoading(false);
+        if (active && fetchVersion === alarmFetchVersionRef.current) setIsLoading(false);
       }
     };
-    fetchInitial();
+    const onNewAlarm = ({ category, alarm }) => {
+      if (String(category || alarm?.category || '').toLowerCase() === 'ethernet') {
+        fetchAlarms();
+      }
+    };
+    socket.on('newAlarm', onNewAlarm);
+    fetchAlarms();
 
     return () => {
+      active = false;
       socket.off('newAlarm', onNewAlarm);
       socket.disconnect();
     };
@@ -317,7 +299,7 @@ const BottomPanel = ({ onClose, onMinimize, onMaximize, isMaximized, panelHeight
                 height={listHeight}
                 itemCount={rows.length}
                 itemSize={ROW_HEIGHT}
-                itemData={{ rows, widths, total, now }}
+                itemData={{ rows, widths, total }}
                 width="100%"
               >
                 {Row}

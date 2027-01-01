@@ -1452,7 +1452,12 @@ console.log("Status.",Status);
         UPDATE unified_alarm_tb AS alarm
         SET "AlarmStatus" = 'CLOSED',
             "LastReportTime" = CURRENT_TIMESTAMP,
-            "time_duration" = GREATEST(0, EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - alarm."FirstReportTime")))::TEXT
+            "time_duration" = GREATEST(0, EXTRACT(EPOCH FROM (
+              CURRENT_TIMESTAMP - CASE
+                WHEN alarm."Status" = 'DOWN' THEN COALESCE(alarm."LastReportTime", alarm."FirstReportTime")
+                ELSE alarm."FirstReportTime"
+              END
+            )))::TEXT
         FROM jsonb_to_recordset($1::jsonb) AS incoming(node_id INTEGER, port_key TEXT, status TEXT)
         JOIN hierarchical_items AS device ON device.id = incoming.node_id
         WHERE alarm."SourceName" = device.name
@@ -1470,7 +1475,7 @@ console.log("Status.",Status);
           CASE WHEN incoming.status = 'down' THEN 'Critical' ELSE 'Info' END,
           upper(incoming.status),
           CURRENT_TIMESTAMP,
-          CURRENT_TIMESTAMP,
+          NULL,
           device.name,
           'Ethernet',
           COALESCE(device.division_name, 'N/A'),
@@ -1479,10 +1484,27 @@ console.log("Status.",Status);
           COALESCE(device.ip_address, 'Unknown'),
           COALESCE(device.device_model, 'Unknown'),
           'OPEN',
-          '0'
+          CASE
+            WHEN incoming.status = 'up' AND previous_down."id" IS NOT NULL
+              THEN previous_down."time_duration"
+            ELSE 'N/A'
+          END
         FROM jsonb_to_recordset($1::jsonb) AS incoming(node_id INTEGER, port_key TEXT, status TEXT)
         JOIN hierarchical_items AS device ON device.id = incoming.node_id
-        RETURNING "id", "SourceName", "AlarmID", "Status", "FirstReportTime", "IPAddress", "DeviceType"
+        LEFT JOIN LATERAL (
+          SELECT prior."id", prior."time_duration"
+          FROM unified_alarm_tb AS prior
+          WHERE prior."SourceName" = device.name
+            AND prior."AlarmID" = 'Port' || substring(incoming.port_key FROM '[0-9]+$')
+            AND prior."Status" = 'DOWN'
+            AND prior."AlarmStatus" = 'CLOSED'
+          ORDER BY prior."LastReportTime" DESC NULLS LAST, prior."id" DESC
+          LIMIT 1
+        ) AS previous_down ON TRUE
+        RETURNING "id", "SourceName", "AlarmID", "Status",
+          to_char("FirstReportTime", 'YYYY-MM-DD HH24:MI:SS') AS "FirstReportTime",
+          to_char("LastReportTime", 'YYYY-MM-DD HH24:MI:SS') AS "LastReportTime",
+          "time_duration", "IPAddress", "DeviceType"
       `, [JSON.stringify(changes)]);
       insertedAlarmRows = alarmResult.rows;
       await client.query('COMMIT');
@@ -1517,6 +1539,8 @@ console.log("Status.",Status);
           port_status: alarm.Status,
           category: 'Ethernet',
           alarm_generated_time: alarm.FirstReportTime,
+          alarm_closed_time: alarm.LastReportTime,
+          alarm_duration_time: alarm.time_duration,
           ip_address: alarm.IPAddress,
         },
       });

@@ -1612,10 +1612,61 @@ router.delete(
             "Stn_Location_to" AS connected_to,
             "Location" AS nw_ring,
             "IPAddress" AS ip_address,
-            "FirstReportTime" AS alarm_generated_time
-          FROM unified_alarm_tb
-          WHERE "Category" = 'Ethernet' AND "AlarmStatus" = 'OPEN'
-          ORDER BY "FirstReportTime" DESC, "id" DESC
+            CASE
+              WHEN alarm."Status" = 'UP' AND previous_down."LastReportTime" IS NOT NULL
+                THEN COALESCE(
+                  to_char(previous_up."LastReportTime", 'YYYY-MM-DD HH24:MI:SS'),
+                  to_char(previous_down."FirstReportTime", 'YYYY-MM-DD HH24:MI:SS')
+                )
+              WHEN alarm."Status" = 'DOWN'
+                AND alarm."time_duration" = 'N/A'
+                AND alarm."LastReportTime" IS NOT NULL
+                THEN to_char(alarm."LastReportTime", 'YYYY-MM-DD HH24:MI:SS')
+              ELSE to_char(alarm."FirstReportTime", 'YYYY-MM-DD HH24:MI:SS')
+            END AS alarm_generated_time,
+            CASE
+              WHEN alarm."Status" = 'UP' AND previous_down."LastReportTime" IS NOT NULL
+                THEN to_char(previous_down."LastReportTime", 'YYYY-MM-DD HH24:MI:SS')
+              ELSE NULL::text
+            END AS alarm_closed_time,
+            CASE
+              WHEN alarm."Status" = 'UP' AND alarm."time_duration" = 'N/A'
+                THEN previous_down."time_duration"
+              ELSE alarm."time_duration"
+            END AS alarm_duration_time
+          FROM unified_alarm_tb AS alarm
+          LEFT JOIN LATERAL (
+            SELECT prior."FirstReportTime", prior."LastReportTime", prior."time_duration"
+            FROM unified_alarm_tb AS prior
+            WHERE prior."SourceName" = alarm."SourceName"
+              AND prior."AlarmID" = alarm."AlarmID"
+              AND prior."Category" = alarm."Category"
+              AND prior."Status" = 'DOWN'
+              AND prior."AlarmStatus" = 'CLOSED'
+              AND prior."LastReportTime" <= alarm."FirstReportTime"
+            ORDER BY prior."LastReportTime" DESC, prior."id" DESC
+            LIMIT 1
+          ) AS previous_down ON TRUE
+          LEFT JOIN LATERAL (
+            SELECT prior."LastReportTime"
+            FROM unified_alarm_tb AS prior
+            WHERE prior."SourceName" = alarm."SourceName"
+              AND prior."AlarmID" = alarm."AlarmID"
+              AND prior."Category" = alarm."Category"
+              AND prior."Status" = 'UP'
+              AND prior."AlarmStatus" = 'CLOSED'
+              AND prior."LastReportTime" <= alarm."FirstReportTime"
+            ORDER BY prior."LastReportTime" DESC, prior."id" DESC
+            LIMIT 1
+          ) AS previous_up ON TRUE
+          WHERE alarm."Category" = 'Ethernet' AND alarm."AlarmStatus" = 'OPEN'
+          ORDER BY CASE
+            WHEN alarm."Status" = 'DOWN'
+              AND alarm."time_duration" = 'N/A'
+              AND alarm."LastReportTime" IS NOT NULL
+              THEN alarm."LastReportTime"
+            ELSE alarm."FirstReportTime"
+          END DESC, alarm."id" DESC
           LIMIT $1
         `, [limit]),
         client.query(`
@@ -1624,11 +1675,7 @@ router.delete(
           WHERE "Category" = 'Ethernet' AND "AlarmStatus" = 'OPEN'
         `),
       ]);
-      const alarms = alarmsResult.rows.map((alarm) => ({
-        ...alarm,
-        alarm_closed_time: null,
-      }));
-      res.status(200).json({ alarms, total: Number(countResult.rows[0].total) });
+      res.status(200).json({ alarms: alarmsResult.rows, total: Number(countResult.rows[0].total) });
     } catch (error) {
       logger.error(`Error fetching open Ethernet alarms: ${error.message}`);
       res.status(500).json({ message: 'Failed to fetch alarms', error: error.message });
