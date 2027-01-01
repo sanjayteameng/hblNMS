@@ -754,16 +754,58 @@ router.get(
         [nodeId]
       );
 
+      const allDevicesResult = await client.query(
+  `SELECT id, name,
+          output_name1, output_name2, output_name3, output_name4,
+          output_name5, output_name6, output_name7, output_name8
+   FROM hierarchical_items
+   WHERE type = 'device'`
+);
+const allDevices = allDevicesResult.rows;
+
+// key: "RemoteName||portLabel" → who uses it
+const occupied = {};
+for (const dev of allDevices) {
+  for (let i = 1; i <= 8; i++) {
+    const combo = dev[`output_name${i}`];
+    if (!combo || String(combo).trim() === "") continue;
+    const value = String(combo).trim();
+    let matchedName = null;
+    let portLabel = null;
+    for (const other of allDevices) {
+      const prefix = other.name + "-";
+      if (value.startsWith(prefix)) {
+        if (!matchedName || other.name.length > matchedName.length) {
+          matchedName = other.name;
+          portLabel = value.slice(prefix.length);
+        }
+      }
+    }
+    if (!matchedName || !portLabel) continue;
+    occupied[`${matchedName}||${portLabel}`] = {
+      nodeId: String(dev.id),
+      nodeName: dev.name,
+      localPort: i,
+    };
+  }
+}
+
       // Build ports array from input_name1..8 (only non-empty)
       const remoteNodes = remoteResult.rows.map((row) => {
         const ports = [];
         for (let i = 1; i <= 8; i++) {
           const name = row[`input_name${i}`];
           if (name != null && String(name).trim() !== "") {
-            ports.push({
-              id: String(i),          // stable id
-              name: String(name).trim(),
-            });
+          ports.push({
+  id: String(i),
+  name: String(name).trim(),
+  occupiedBy: (() => {
+    const key = `${row.name}||${String(name).trim()}`;
+    const used = occupied[key];
+    if (used && String(used.nodeId) !== String(nodeId)) return used;
+    return null;
+  })(),
+});
           }
         }
         return {
@@ -881,6 +923,7 @@ router.patch(
       output_name7 = null,
       output_name8 = null,
     } = req.body;
+const force = req.body.force === true || req.body.force === "true";
 
     const normalize = (v) =>
       v == null || String(v).trim() === "" ? null : String(v).trim();
@@ -917,6 +960,83 @@ router.patch(
       const localName = current.rows[0].name;
       const localIp = current.rows[0].ip_address;
 
+            // ---- conflict check (skip if force) ----
+      if (!force) {
+        const allDev = await client.query(
+          `SELECT id, name,
+                  output_name1, output_name2, output_name3, output_name4,
+                  output_name5, output_name6, output_name7, output_name8
+           FROM hierarchical_items
+           WHERE type = 'device'`
+        );
+        const devices = allDev.rows;
+
+        const occupied = {};
+        for (const dev of devices) {
+          if (String(dev.id) === String(nodeId)) continue; // ignore current node
+          for (let i = 1; i <= 8; i++) {
+            const combo = dev[`output_name${i}`];
+            if (!combo || !String(combo).trim()) continue;
+            const value = String(combo).trim();
+            let matchedName = null;
+            let portLabel = null;
+            for (const other of devices) {
+              const prefix = other.name + "-";
+              if (value.startsWith(prefix)) {
+                if (!matchedName || other.name.length > matchedName.length) {
+                  matchedName = other.name;
+                  portLabel = value.slice(prefix.length);
+                }
+              }
+            }
+            if (matchedName && portLabel) {
+              occupied[`${matchedName}||${portLabel}`] = {
+                nodeId: String(dev.id),
+                nodeName: dev.name,
+                localPort: i,
+              };
+            }
+          }
+        }
+
+        const conflicts = [];
+        for (let i = 0; i < 8; i++) {
+          const combo = outputValues[i];
+          if (!combo) continue;
+          const value = String(combo).trim();
+          let matchedName = null;
+          let portLabel = null;
+          for (const other of devices) {
+            const prefix = other.name + "-";
+            if (value.startsWith(prefix)) {
+              if (!matchedName || other.name.length > matchedName.length) {
+                matchedName = other.name;
+                portLabel = value.slice(prefix.length);
+              }
+            }
+          }
+          if (!matchedName || !portLabel) continue;
+          const used = occupied[`${matchedName}||${portLabel}`];
+          if (used) {
+            conflicts.push({
+              localPort: i + 1,
+              combination: value,
+              usedBy: used,
+            });
+          }
+        }
+
+        if (conflicts.length > 0) {
+          await client.query("ROLLBACK");
+          return res.status(409).json({
+            error: "Some ports are already mapped by other nodes",
+            message:
+              "This port is already mapped. Click Save again if you want to force map.",
+            requiresForce: true,
+            conflicts,
+          });
+        }
+      }
       // C: keep existing product behavior – update hierarchical_items.output_name*
       const result = await client.query(
         `UPDATE hierarchical_items SET

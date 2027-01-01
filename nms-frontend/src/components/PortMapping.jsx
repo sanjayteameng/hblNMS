@@ -31,6 +31,9 @@ const PortMapping = ({
     Array.from({ length: portCount }, () => ({ nodeId: "", portId: "" }))
   );
 
+  const [forceSave, setForceSave] = useState(false);
+const [conflictMsg, setConflictMsg] = useState(null);
+
   useEffect(() => {
     console.log("PortMapping currentNodeId =", currentNodeId); // debug
 
@@ -45,6 +48,8 @@ const PortMapping = ({
     const load = async () => {
       setLoading(true);
       setError(null);
+      setForceSave(false);
+setConflictMsg(null);
       try {
         const url = `${apiBase}/api/hierarchical-data/${currentNodeId}/port-mapping`;
         console.log("Fetching", url);
@@ -98,6 +103,8 @@ const PortMapping = ({
     remoteNodes.find((n) => String(n.id) === String(nodeId));
 
   const handleNodeChange = (index, nodeId) => {
+    setForceSave(false);
+setConflictMsg(null);
     setMappings((prev) =>
       prev.map((item, i) =>
         i === index ? { nodeId, portId: "" } : item
@@ -106,6 +113,8 @@ const PortMapping = ({
   };
 
   const handlePortChange = (index, portId) => {
+    setForceSave(false);
+setConflictMsg(null);
     setMappings((prev) =>
       prev.map((item, i) =>
         i === index ? { ...item, portId } : item
@@ -143,6 +152,7 @@ const PortMapping = ({
         output_name6: null,
         output_name7: null,
         output_name8: null,
+        force: forceSave,
       };
 
       mappings.forEach((m, index) => {
@@ -160,10 +170,25 @@ const PortMapping = ({
         }
       );
 
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.error || `Save failed (${res.status})`);
-      }
+    if (res.status === 409) {
+  const data = await res.json().catch(() => ({}));
+  setConflictMsg(
+    data.message ||
+      "This port is already mapped on another node. Click Save again to force map."
+  );
+  setForceSave(true);
+  setSaving(false);
+  return;
+}
+
+if (!res.ok) {
+  const data = await res.json().catch(() => ({}));
+  throw new Error(data.error || `Save failed (${res.status})`);
+}
+
+// on success:
+setForceSave(false);
+setConflictMsg(null);
 
       const result = await res.json();
 
@@ -248,6 +273,11 @@ const PortMapping = ({
             {error}
           </div>
         )}
+        {conflictMsg && (
+  <div className="mx-4 mt-3 rounded-md bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
+    {conflictMsg}
+  </div>
+)}
 
         {/* Body */}
         <div className="px-4 py-4">
@@ -333,6 +363,9 @@ const selectedPort = availablePorts.find(
                       {availablePorts.map((port) => (
                         <option key={port.id} value={port.id}>
                           {port.name}
+                           {port.occupiedBy
+      ? ` (used by ${port.occupiedBy.nodeName} PORT ${port.occupiedBy.localPort})`
+      : ""}
                         </option>
                       ))}
                     </select>
@@ -388,7 +421,11 @@ const selectedPort = availablePorts.find(
               disabled={saving}
               className="rounded-md bg-[#117F8D] px-4 py-2 text-[11px] font-semibold text-white shadow-sm transition hover:bg-[#0d6874] active:scale-[0.98] disabled:opacity-50"
             >
-              {saving ? "Saving…" : "Save Configuration"}
+              {saving
+  ? "Saving…"
+  : forceSave
+    ? "Force Save"
+    : "Save Configuration"}
             </button>
           </div>
         </div>
