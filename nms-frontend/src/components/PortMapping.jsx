@@ -1,5 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { API_BASE_URL } from '../config';
+import { toast } from "react-toastify";
+import { RefreshCw } from "lucide-react";
 
 const PortMapping = ({
   currentNodeId: currentNodeIdProp,
@@ -25,6 +27,7 @@ const PortMapping = ({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [currentNode, setCurrentNode] = useState(null);
   const [remoteNodes, setRemoteNodes] = useState([]);
   const [mappings, setMappings] = useState(() =>
@@ -98,10 +101,54 @@ setConflictMsg(null);
     };
   }, [currentNodeId, portCount, apiBase])
 
+  const handleRefresh = async () => {
+  setRefreshing(true);
+
+  try {
+    const res = await fetch(
+      `${apiBase}/api/hierarchical-data/${currentNodeId}/port-mapping`,
+      {
+        method: "GET",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+      }
+    );
+
+    if (!res.ok) {
+      throw new Error("Failed to refresh port mapping");
+    }
+
+    const data = await res.json();
+
+    setCurrentNode(data.currentNode);
+    setRemoteNodes(Array.isArray(data.remoteNodes) ? data.remoteNodes : []);
+
+    const initial = Array.from({ length: portCount }, (_, i) => {
+      const m = data.mappings?.[i];
+
+      return {
+        nodeId: m?.nodeId != null ? String(m.nodeId) : "",
+        portId: m?.portId != null ? String(m.portId) : "",
+      };
+    });
+
+    setMappings(initial);
+    setForceSave(false);
+    setConflictMsg(null);
+    setError(null);
+
+    toast.success("Port mapping refreshed successfully");
+  } catch (err) {
+    toast.error(err.message || "Failed to refresh port mapping");
+  } finally {
+    setRefreshing(false);
+  }
+};
   // ---------- Helpers ----------
   const getNode = (nodeId) =>
     remoteNodes.find((n) => String(n.id) === String(nodeId));
 
+  
   const handleNodeChange = (index, nodeId) => {
     setForceSave(false);
 setConflictMsg(null);
@@ -135,8 +182,18 @@ setConflictMsg(null);
   };
 
   // ---------- Save ----------
-  const handleSave = async () => {
-    if (!currentNodeId) return;
+const handleSave = async () => {
+  if (!currentNodeId) return;
+
+  // Check whether a node is selected but its port is not selected
+  const incompleteMapping = mappings.some(
+    (m) => m.nodeId && !m.portId
+  );
+
+  if (incompleteMapping) {
+    toast.warning("Please select a port");
+    return;
+  }
 
     setSaving(true);
     setError(null);
@@ -191,6 +248,7 @@ setForceSave(false);
 setConflictMsg(null);
 
       const result = await res.json();
+      toast.success("Configuration saved successfully");
 
       // Optional: still call parent onSave with a nice array
       const summary = mappings.map((m, index) => {
@@ -252,6 +310,7 @@ setConflictMsg(null);
               </svg>
             </div>
             <div>
+
               <h2 className="text-[15px] font-semibold text-slate-800">
                 Port Mapping
                 {currentNode?.name ? (
@@ -265,6 +324,18 @@ setConflictMsg(null);
               </p>
             </div>
           </div>
+ <button
+  type="button"
+  onClick={handleRefresh}
+  disabled={refreshing}
+  title="Refresh port mapping"
+  className="flex h-8 w-8 items-center justify-center rounded-md text-slate-500 transition hover:bg-slate-100 hover:text-[#117F8D] disabled:opacity-50"
+>
+  <RefreshCw
+    size={16}
+    className={refreshing ? "animate-spin" : ""}
+  />
+</button>
         </div>
 
         {/* Error */}
@@ -363,9 +434,9 @@ const selectedPort = availablePorts.find(
                       {availablePorts.map((port) => (
                         <option key={port.id} value={port.id}>
                           {port.name}
-                           {port.occupiedBy
+                           {/* {port.occupiedBy
       ? ` (used by ${port.occupiedBy.nodeName} PORT ${port.occupiedBy.localPort})`
-      : ""}
+      : ""} */}
                         </option>
                       ))}
                     </select>
@@ -409,7 +480,7 @@ const selectedPort = availablePorts.find(
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={onClose}
+              onClick={() => window.close()}
               disabled={saving}
               className="rounded-md border border-slate-300 bg-white px-4 py-2 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 disabled:opacity-50"
             >
