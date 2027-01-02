@@ -84,7 +84,7 @@ const EditNodeAttributes = ({ showModal, closeModal, nodeData, setNodeData }) =>
     setErrors([]);
     setHighlightedFields([]);
     setIsMockMode(false);
-    void fetchFromDevice();
+    //void fetchFromDevice();
   }, [showModal, nodeData]);
 
   const dismissError = () => {
@@ -145,7 +145,24 @@ const EditNodeAttributes = ({ showModal, closeModal, nodeData, setNodeData }) =>
   const handleRefresh = async () => {
     setIsRefreshing(true);
     try {
-      await fetchFromDevice();
+
+setFormData({
+      name: nodeData.name || '',
+      deviceType: nodeData.type || nodeData.device_type || '',
+      model: nodeData.model || nodeData.device_model || '',
+      ipAddress: nodeData.ip_address || '',
+      subnet: '',
+      gateway: '',
+      mac: '',
+      snmpCommunity: nodeData.community || '',
+      snmpContact: '',
+      snmpLocation: '',
+      systemName: '',
+      managerIp: '',
+      division_name: nodeData.division_name || '',
+    });
+
+     // await fetchFromDevice();
     } finally {
       setIsRefreshing(false);
     }
@@ -168,93 +185,81 @@ const EditNodeAttributes = ({ showModal, closeModal, nodeData, setNodeData }) =>
     setErrors([]);
     setHighlightedFields([]);
   };
+ 
+const handleSave = async () => {
+  const newErrors = [];
+  const newHighlighted = [];
 
-  const handleSave = async () => {
-    const newErrors = [];
-    const newHighlighted = [];
+  if (!formData.name.trim()) {
+    newErrors.push('Node name is required.');
+    newHighlighted.push('name');
+  }
 
-    if (!formData.name.trim()) {
-      newErrors.push('Node name is required.');
-      newHighlighted.push('name');
-    }
-    if (!formData.deviceType) {
-      newErrors.push('Device Type is required.');
-      newHighlighted.push('deviceType');
-    }
-    if (!formData.model) {
-      newErrors.push('Model is required.');
-      newHighlighted.push('model');
-    }
-    if (!formData.ipAddress) {
-      newErrors.push('IP address is required.');
-      newHighlighted.push('ipAddress');
-    }
-    if (!formData.snmpCommunity.trim()) {
-      newErrors.push('SNMP community is required.');
-      newHighlighted.push('snmpCommunity');
-    }
+  if (!formData.deviceType) {
+    newErrors.push('Device Type is required.');
+    newHighlighted.push('deviceType');
+  }
 
-    if (newErrors.length > 0) {
-      setErrors(newErrors);
-      setHighlightedFields(newHighlighted);
-      return;
-    }
+  if (!formData.model) {
+    newErrors.push('Model is required.');
+    newHighlighted.push('model');
+  }
 
-    setIsSaving(true);
-    try {
-      const stationInfoOps = [
-        { oidKey: 'stationIP', value: formData.ipAddress, type: 'string' },
-        { oidKey: 'Subnetmask', value: formData.subnet, type: 'string' },
-        { oidKey: 'Gateway', value: formData.gateway, type: 'string' },
-        { oidKey: 'Contact', value: formData.snmpContact, type: 'string' },
-        { oidKey: 'Location', value: formData.snmpLocation, type: 'string' },
-        { oidKey: 'System_Name', value: formData.systemName, type: 'string' },
-        { oidKey: 'Manager_IP', value: formData.managerIp, type: 'string' },
-        { oidKey: 'snmpCommunity', value: formData.snmpCommunity, type: 'string' },
-      ].filter((op) => String(op.value ?? '').trim() !== '');
+  if (!formData.ipAddress.trim()) {
+    newErrors.push('IP address is required.');
+    newHighlighted.push('ipAddress');
+  }
 
-      await axios.post(
-        `${API_BASE_URL}/api/snmp/set`,
-        {
-          ip: nodeData.ip_address,
-          community: nodeData.community,
-          deviceType: formData.model,
-          category: 'station_info',
-          operations: stationInfoOps,
-        },
-        { withCredentials: true },
-      );
+  if (!formData.snmpCommunity.trim()) {
+    newErrors.push('SNMP community is required.');
+    newHighlighted.push('snmpCommunity');
+  }
 
-      const updatePayload = {
-        name: formData.name.trim(),
-        division_name: formData.division_name,
-        device_type: formData.deviceType,
-        model: formData.model,
-        station_ip: formData.ipAddress,
-        community: formData.snmpCommunity.trim(),
-      };
+  if (newErrors.length > 0) {
+    setErrors(newErrors);
+    setHighlightedFields(newHighlighted);
+    return;
+  }
 
-      await axios.patch(`${API_BASE_URL}/api/hierarchical-data/${nodeData.id}`, updatePayload, {
-        withCredentials: true,
-      });
+  setIsSaving(true);
 
-      setNodeData((prev) => ({
-        ...prev,
-        ...updatePayload,
-        type: updatePayload.device_type,
-        ip_address: updatePayload.station_ip,
-      }));
+  try {
+    const updatePayload = {
+      name: formData.name.trim(),
+      division_name: formData.division_name,
+      device_type: formData.deviceType,
+      model: formData.model,
+      ip_address: formData.ipAddress.trim(),
+      community: formData.snmpCommunity.trim(),
+    };
 
-      toast.success('Node updated successfully');
-      closeModal();
-    } catch (err) {
-      const msg = err.response?.data?.error || 'Failed to update node';
-      toast.error(msg);
-      setErrors([msg]);
-    } finally {
-      setIsSaving(false);
-    }
-  };
+    const response = await axios.patch(
+      `${API_BASE_URL}/api/hierarchical-data/${nodeData.id}`,
+      updatePayload,
+      { withCredentials: true }
+    );
+
+    setNodeData((prev) => ({
+      ...prev,
+      ...updatePayload,
+      type: updatePayload.device_type,
+      ip_address: updatePayload.ip_address,
+    }));
+
+    toast.success('Node updated successfully');
+    closeModal();
+
+  } catch (err) {
+    const msg =
+      err.response?.data?.error || 'Failed to update node';
+
+    toast.error(msg);
+    setErrors([msg]);
+
+  } finally {
+    setIsSaving(false);
+  }
+};
 
   if (!showModal || !nodeData) return null;
 
@@ -356,12 +361,17 @@ const EditNodeAttributes = ({ showModal, closeModal, nodeData, setNodeData }) =>
                   />
 
                   {/* Now non-editable labels */}
-                  <Field label="IP address:" name="ipAddress" value={formData.ipAddress} readOnly />
-                  {/* <Field label="Subnet:" name="subnet" value={formData.subnet} readOnly />
-                  <Field label="Gateway:" name="gateway" value={formData.gateway} readOnly />
 
-                  <Field label="MAC:" name="mac" value={formData.mac} readOnly /> */}
+                 <Field
+                  label="IP address:"
+                  name="ipAddress"
+                  value={formData.ipAddress}
+                  onChange={handleChange}
+                  highlighted={highlightedFields.includes('ipAddress')}
+                  //placeholder="192.168.1.100"
+                />
 
+                
                   <Field
                     label="SNMP community:"
                     name="snmpCommunity"
