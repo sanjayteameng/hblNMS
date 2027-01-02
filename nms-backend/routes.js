@@ -2564,11 +2564,10 @@ if (nodeName) {
     // });
 
     router.get('/api/alarmspage', authenticateToken, async (req, res) => {
-      const { 
+        const {
         nodeName, 
         fromDate, 
         toDate, 
-        category,
         page = 1, 
         pageSize = 100 
       } = req.query;
@@ -2586,46 +2585,136 @@ if (nodeName) {
           return res.status(400).json({ message: 'Invalid page or pageSize' });
         }
 
-        const tableName = 'unified_alarm_tb';
         const client = await pool.connect();
 
-        // Build WHERE clause
-        let baseQuery = `FROM ${tableName} WHERE 1=1`;
+        let baseQuery = `
+          FROM unified_alarm_tb AS alarm
+          LEFT JOIN hierarchical_items AS device
+            ON device.name = alarm."SourceName" AND device.type = 'device'
+          LEFT JOIN hierarchical_items AS location
+            ON location.id = device.parent_id AND location.type = 'location'
+          LEFT JOIN LATERAL (
+            SELECT connection_row.*
+            FROM connecting_tb AS connection_row
+            WHERE connection_row."Name" = alarm."SourceName"
+            ORDER BY connection_row.id DESC
+            LIMIT 1
+          ) AS connection ON TRUE
+          LEFT JOIN LATERAL (
+            SELECT
+              CASE substring(alarm."AlarmID" FROM '^Port([1-8])$')
+                WHEN '1' THEN connection.port1_device WHEN '2' THEN connection.port2_device
+                WHEN '3' THEN connection.port3_device WHEN '4' THEN connection.port4_device
+                WHEN '5' THEN connection.port5_device WHEN '6' THEN connection.port6_device
+                WHEN '7' THEN connection.port7_device WHEN '8' THEN connection.port8_device
+              END AS peer_device,
+              CASE substring(alarm."AlarmID" FROM '^Port([1-8])$')
+                WHEN '1' THEN connection.port1_no WHEN '2' THEN connection.port2_no
+                WHEN '3' THEN connection.port3_no WHEN '4' THEN connection.port4_no
+                WHEN '5' THEN connection.port5_no WHEN '6' THEN connection.port6_no
+                WHEN '7' THEN connection.port7_no WHEN '8' THEN connection.port8_no
+              END AS peer_port
+          ) AS port_connection ON TRUE
+          LEFT JOIN hierarchical_items AS peer_device
+            ON peer_device.name = port_connection.peer_device AND peer_device.type = 'device'
+          LEFT JOIN LATERAL (
+            SELECT prior."FirstReportTime", prior."LastReportTime", prior."time_duration"
+            FROM unified_alarm_tb AS prior
+            WHERE prior."SourceName" = alarm."SourceName"
+              AND prior."AlarmID" = alarm."AlarmID"
+              AND prior."Category" = alarm."Category"
+              AND prior."Status" = 'DOWN'
+              AND prior."AlarmStatus" = 'CLOSED'
+              AND prior."LastReportTime" <= alarm."FirstReportTime"
+            ORDER BY prior."LastReportTime" DESC, prior."id" DESC
+            LIMIT 1
+          ) AS previous_down ON TRUE
+          LEFT JOIN LATERAL (
+            SELECT prior."LastReportTime"
+            FROM unified_alarm_tb AS prior
+            WHERE prior."SourceName" = alarm."SourceName"
+              AND prior."AlarmID" = alarm."AlarmID"
+              AND prior."Category" = alarm."Category"
+              AND prior."Status" = 'UP'
+              AND prior."AlarmStatus" = 'CLOSED'
+              AND prior."LastReportTime" <= alarm."FirstReportTime"
+            ORDER BY prior."LastReportTime" DESC, prior."id" DESC
+            LIMIT 1
+          ) AS previous_up ON TRUE
+          WHERE alarm."Category" = 'Ethernet'
+        `;
         const params = [];
         let paramIndex = 1;
 
         // Node filter
         if (nodeName) {
-          baseQuery += ` AND "SourceName" = $${paramIndex++}`;
+          baseQuery += ` AND alarm."SourceName" = $${paramIndex++}`;
           params.push(nodeName);
-        }
-
-        // Category filter
-        if (category) {
-          baseQuery += ` AND "Category" ILIKE $${paramIndex++}`;
-          params.push(category);
         }
 
         // Date range filter
         if (fromDate && toDate) {
-          baseQuery += ` AND "FirstReportTime" BETWEEN $${paramIndex++} AND $${paramIndex++}`;
+          baseQuery += ` AND GREATEST(
+            NULLIF(alarm."FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'),
+            alarm."LastReportTime"
+          ) BETWEEN $${paramIndex++} AND $${paramIndex++}`;
           params.push(fromDate, toDate);
         }
 
         // Main SELECT
         const query = `
           SELECT
-            "id",
-            "SourceName"      AS node_name,
-            "IPAddress"       AS ip_address,
-            "DeviceType"      AS model,
-            "DeviceType"      AS device_type,
-            "AlarmID"         AS alarm_id,
-            "Status"          AS status,
-            "Category"        AS category,
-            "FirstReportTime" AS timestamp
+            alarm."id",
+            alarm."SourceName" AS node_name,
+            alarm."IPAddress" AS ip_address,
+            alarm."DeviceType" AS model,
+            alarm."AlarmID" AS alarm_id,
+            alarm."Status" AS status,
+            alarm."Category" AS category,
+            alarm."FirstReportTime" AS timestamp,
+            CASE
+              WHEN alarm."FirstReportTime" = TIMESTAMP '0001-01-01 00:00:00' THEN NULL
+              WHEN alarm."AlarmStatus" = 'OPEN' AND alarm."Status" = 'UP'
+                AND previous_down."LastReportTime" IS NOT NULL
+                THEN COALESCE(
+                  to_char(previous_up."LastReportTime", 'YYYY-MM-DD HH24:MI:SS'),
+                  to_char(previous_down."FirstReportTime", 'YYYY-MM-DD HH24:MI:SS')
+                )
+              ELSE to_char(alarm."FirstReportTime", 'YYYY-MM-DD HH24:MI:SS')
+            END AS alarm_generated_time,
+            CASE
+              WHEN alarm."AlarmStatus" = 'OPEN' AND alarm."Status" = 'UP'
+                AND previous_down."LastReportTime" IS NOT NULL
+                THEN to_char(previous_down."LastReportTime", 'YYYY-MM-DD HH24:MI:SS')
+              ELSE to_char(alarm."LastReportTime", 'YYYY-MM-DD HH24:MI:SS')
+            END AS alarm_closed_time,
+            alarm."time_duration" AS alarm_duration_time,
+            CASE
+              WHEN peer_device.name IS NULL THEN 'N/A'
+              ELSE peer_device.name || CASE
+                WHEN NULLIF(port_connection.peer_port, '') IS NULL THEN ''
+                ELSE ' — ' || COALESCE(
+                  CASE port_connection.peer_port
+                    WHEN '1' THEN NULLIF(BTRIM(peer_device.input_name1), '')
+                    WHEN '2' THEN NULLIF(BTRIM(peer_device.input_name2), '')
+                    WHEN '3' THEN NULLIF(BTRIM(peer_device.input_name3), '')
+                    WHEN '4' THEN NULLIF(BTRIM(peer_device.input_name4), '')
+                    WHEN '5' THEN NULLIF(BTRIM(peer_device.input_name5), '')
+                    WHEN '6' THEN NULLIF(BTRIM(peer_device.input_name6), '')
+                    WHEN '7' THEN NULLIF(BTRIM(peer_device.input_name7), '')
+                    WHEN '8' THEN NULLIF(BTRIM(peer_device.input_name8), '')
+                  END,
+                  'Port ' || port_connection.peer_port
+                )
+              END
+            END AS connected_to,
+            COALESCE(location.name, 'N/A') AS nw_ring,
+            GREATEST(
+              NULLIF(alarm."FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'),
+              alarm."LastReportTime"
+            ) AS latest_timestamp
           ${baseQuery}
-          ORDER BY "FirstReportTime" DESC, "id" DESC
+          ORDER BY latest_timestamp DESC NULLS LAST, alarm."id" DESC
           LIMIT $${paramIndex++} OFFSET $${paramIndex++}
         `;
 
@@ -2649,11 +2738,16 @@ if (nodeName) {
           node_name: row.node_name || 'Unknown',
           ip_address: row.ip_address || 'N/A',
           model: row.model || 'Unknown',
-          device_type: row.device_type || 'Unknown',
           alarm_id: row.alarm_id || 'N/A',
           status: row.status || 'N/A',
           category: row.category || 'N/A',
           timestamp: row.timestamp,
+          alarm_generated_time: row.alarm_generated_time,
+          alarm_closed_time: row.alarm_closed_time,
+          alarm_duration_time: row.alarm_duration_time,
+          connected_to: row.connected_to || 'N/A',
+          nw_ring: row.nw_ring || 'N/A',
+          latest_timestamp: row.latest_timestamp,
         }));
 
         client.release();
@@ -2677,7 +2771,7 @@ if (nodeName) {
 
 
     router.get('/api/alarms/export', authenticateToken, async (req, res) => {
-    const { nodeName, category, fromDate, toDate, proceed = 'false' } = req.query;
+    const { nodeName, fromDate, toDate, proceed = 'false' } = req.query;
 
     const MAX_ALARM_LIMIT = 10000;
     const MAX_MONTHS = 3;
@@ -2707,27 +2801,25 @@ if (nodeName) {
       }
 
       // ------------------ BUILD WHERE CLAUSE ------------------
-      let whereClause = ` WHERE 1=1`;
+      let whereClause = ` WHERE alarm."Category" = 'Ethernet'`;
       const params = [];
       let paramIndex = 1;
 
       if (nodeName) {
-        whereClause += ` AND "SourceName" = $${paramIndex++}`;
+        whereClause += ` AND alarm."SourceName" = $${paramIndex++}`;
         params.push(nodeName);
       }
 
-      if (category) {
-        whereClause += ` AND "Category" ILIKE $${paramIndex++}`;
-        params.push(category);
-      }
-
       if (fromDate && toDate) {
-        whereClause += ` AND "FirstReportTime" BETWEEN $${paramIndex++} AND $${paramIndex++}`;
+        whereClause += ` AND GREATEST(
+          NULLIF(alarm."FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'),
+          alarm."LastReportTime"
+        ) BETWEEN $${paramIndex++} AND $${paramIndex++}`;
         params.push(fromDate, toDate);
       }
 
       // ------------------ COUNT TOTAL ------------------
-      const countQuery = `SELECT COUNT(*) AS count FROM unified_alarm_tb ${whereClause}`;
+      const countQuery = `SELECT COUNT(*) AS count FROM unified_alarm_tb AS alarm ${whereClause}`;
       const countRes = await client.query(countQuery, params);
       const alarmCount = parseInt(countRes.rows[0].count, 10);
 
@@ -2742,18 +2834,113 @@ if (nodeName) {
       // ------------------ FETCH DATA ------------------
       let query = `
         SELECT
-          "id",
-          "SourceName"      AS node_name,
-          "DeviceType"      AS model,
-          "DeviceType"      AS device_type,
-          "IPAddress"       AS ip_address,
-          "Category"        AS category,
-          "AlarmID"         AS alarm_id,
-          "Status"          AS status,
-          "FirstReportTime" AS timestamp
-        FROM unified_alarm_tb
+          alarm."id",
+          alarm."SourceName" AS node_name,
+          alarm."DeviceType" AS model,
+          alarm."IPAddress" AS ip_address,
+          alarm."Category" AS category,
+          alarm."AlarmID" AS alarm_id,
+          alarm."Status" AS status,
+          alarm."FirstReportTime" AS timestamp,
+          CASE
+            WHEN alarm."FirstReportTime" = TIMESTAMP '0001-01-01 00:00:00' THEN NULL
+            WHEN alarm."AlarmStatus" = 'OPEN' AND alarm."Status" = 'UP'
+              AND previous_down."LastReportTime" IS NOT NULL
+              THEN COALESCE(
+                to_char(previous_up."LastReportTime", 'YYYY-MM-DD HH24:MI:SS'),
+                to_char(previous_down."FirstReportTime", 'YYYY-MM-DD HH24:MI:SS')
+              )
+            ELSE to_char(alarm."FirstReportTime", 'YYYY-MM-DD HH24:MI:SS')
+          END AS alarm_generated_time,
+          CASE
+            WHEN alarm."AlarmStatus" = 'OPEN' AND alarm."Status" = 'UP'
+              AND previous_down."LastReportTime" IS NOT NULL
+              THEN to_char(previous_down."LastReportTime", 'YYYY-MM-DD HH24:MI:SS')
+            ELSE to_char(alarm."LastReportTime", 'YYYY-MM-DD HH24:MI:SS')
+          END AS alarm_closed_time,
+          alarm."time_duration" AS alarm_duration_time,
+          CASE
+            WHEN peer_device.name IS NULL THEN 'N/A'
+            ELSE peer_device.name || CASE
+              WHEN NULLIF(port_connection.peer_port, '') IS NULL THEN ''
+              ELSE ' — ' || COALESCE(
+                CASE port_connection.peer_port
+                  WHEN '1' THEN NULLIF(BTRIM(peer_device.input_name1), '')
+                  WHEN '2' THEN NULLIF(BTRIM(peer_device.input_name2), '')
+                  WHEN '3' THEN NULLIF(BTRIM(peer_device.input_name3), '')
+                  WHEN '4' THEN NULLIF(BTRIM(peer_device.input_name4), '')
+                  WHEN '5' THEN NULLIF(BTRIM(peer_device.input_name5), '')
+                  WHEN '6' THEN NULLIF(BTRIM(peer_device.input_name6), '')
+                  WHEN '7' THEN NULLIF(BTRIM(peer_device.input_name7), '')
+                  WHEN '8' THEN NULLIF(BTRIM(peer_device.input_name8), '')
+                END,
+                'Port ' || port_connection.peer_port
+              )
+            END
+          END AS connected_to,
+          COALESCE(location.name, 'N/A') AS nw_ring,
+          GREATEST(
+            NULLIF(alarm."FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'),
+            alarm."LastReportTime"
+          ) AS latest_timestamp
+        FROM unified_alarm_tb AS alarm
+        LEFT JOIN hierarchical_items AS device
+          ON device.name = alarm."SourceName" AND device.type = 'device'
+        LEFT JOIN hierarchical_items AS location
+          ON location.id = device.parent_id AND location.type = 'location'
+        LEFT JOIN LATERAL (
+          SELECT connection_row.*
+          FROM connecting_tb AS connection_row
+          WHERE connection_row."Name" = alarm."SourceName"
+          ORDER BY connection_row.id DESC
+          LIMIT 1
+        ) AS connection ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT
+            CASE substring(alarm."AlarmID" FROM '^Port([1-8])$')
+              WHEN '1' THEN connection.port1_device WHEN '2' THEN connection.port2_device
+              WHEN '3' THEN connection.port3_device WHEN '4' THEN connection.port4_device
+              WHEN '5' THEN connection.port5_device WHEN '6' THEN connection.port6_device
+              WHEN '7' THEN connection.port7_device WHEN '8' THEN connection.port8_device
+            END AS peer_device,
+            CASE substring(alarm."AlarmID" FROM '^Port([1-8])$')
+              WHEN '1' THEN connection.port1_no WHEN '2' THEN connection.port2_no
+              WHEN '3' THEN connection.port3_no WHEN '4' THEN connection.port4_no
+              WHEN '5' THEN connection.port5_no WHEN '6' THEN connection.port6_no
+              WHEN '7' THEN connection.port7_no WHEN '8' THEN connection.port8_no
+            END AS peer_port
+        ) AS port_connection ON TRUE
+        LEFT JOIN hierarchical_items AS peer_device
+          ON peer_device.name = port_connection.peer_device AND peer_device.type = 'device'
+        LEFT JOIN LATERAL (
+          SELECT prior."FirstReportTime", prior."LastReportTime", prior."time_duration"
+          FROM unified_alarm_tb AS prior
+          WHERE prior."SourceName" = alarm."SourceName"
+            AND prior."AlarmID" = alarm."AlarmID"
+            AND prior."Category" = alarm."Category"
+            AND prior."Status" = 'DOWN'
+            AND prior."AlarmStatus" = 'CLOSED'
+            AND prior."LastReportTime" <= alarm."FirstReportTime"
+          ORDER BY prior."LastReportTime" DESC, prior."id" DESC
+          LIMIT 1
+        ) AS previous_down ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT prior."LastReportTime"
+          FROM unified_alarm_tb AS prior
+          WHERE prior."SourceName" = alarm."SourceName"
+            AND prior."AlarmID" = alarm."AlarmID"
+            AND prior."Category" = alarm."Category"
+            AND prior."Status" = 'UP'
+            AND prior."AlarmStatus" = 'CLOSED'
+            AND prior."LastReportTime" <= alarm."FirstReportTime"
+          ORDER BY prior."LastReportTime" DESC, prior."id" DESC
+          LIMIT 1
+        ) AS previous_up ON TRUE
         ${whereClause}
-        ORDER BY "FirstReportTime" DESC, "id" DESC
+        ORDER BY GREATEST(
+          NULLIF(alarm."FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'),
+          alarm."LastReportTime"
+        ) DESC NULLS LAST, alarm."id" DESC
       `;
 
       if (proceed === 'true') {
@@ -2766,12 +2953,17 @@ if (nodeName) {
         id: row.id,
         node_name: row.node_name || 'Unknown',
         model: row.model || 'Unknown',
-        device_type: row.device_type || 'Unknown',
         ip_address: row.ip_address || 'N/A',
         category: row.category || 'N/A',
         alarm_id: row.alarm_id || 'N/A',
         status: row.status || 'N/A',
         timestamp: row.timestamp,
+        alarm_generated_time: row.alarm_generated_time,
+        alarm_closed_time: row.alarm_closed_time,
+        alarm_duration_time: row.alarm_duration_time,
+        connected_to: row.connected_to || 'N/A',
+        nw_ring: row.nw_ring || 'N/A',
+        latest_timestamp: row.latest_timestamp,
       }));
 
       // ------------------ LOG ACTIVITY ------------------
@@ -2780,7 +2972,7 @@ if (nodeName) {
         details: JSON.stringify({
           table: 'unified_alarm_tb',
           node_name: nodeName || 'All Nodes',
-          category: category || 'All',
+          category: 'Ethernet',
           from_date: fromDate || null,
           to_date: toDate || null,
           exported_count: allAlarms.length,
@@ -3246,8 +3438,9 @@ if (nodeName) {
       const archiveTable = 'unified_alarm_tb_archive';   // create this table if it doesn't exist
 
       // 4. Build dynamic WHERE clause
-      let whereClause = ` WHERE COALESCE(
-        NULLIF("FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'), "LastReportTime"
+      let whereClause = ` WHERE GREATEST(
+        NULLIF("FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'),
+        "LastReportTime"
       ) BETWEEN $1 AND $2`;
       const params = [fromDate, toDate];
       let paramIndex = 3;

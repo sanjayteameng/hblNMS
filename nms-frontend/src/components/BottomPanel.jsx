@@ -52,6 +52,11 @@ const normalize = (a) => {
   const closedValue = a.alarm_closed_time;
   const generatedMs = toMs(generatedValue);
   const closedMs = toMs(closedValue);
+  const latestMs = generatedMs === null
+    ? closedMs
+    : closedMs === null
+      ? generatedMs
+      : Math.max(generatedMs, closedMs);
   return {
     id: a.id,
     s_no: pick(a.S_No, a.s_no, a.SNo),
@@ -67,6 +72,7 @@ const normalize = (a) => {
     server_duration: pick(a.alarm_duration_time, a.time_duration, a.alarm_duration, a.Alarm_Duration),
     generatedMs,
     closedMs,
+    latestMs,
   };
 };
 
@@ -89,7 +95,7 @@ const prepare = (rows) =>
   rows
     .map(normalize)
     .filter((a, i, self) => self.findIndex((b) => b.id === a.id) === i)
-    .sort((a, b) => (b.generatedMs ?? 0) - (a.generatedMs ?? 0))
+    .sort((a, b) => (b.latestMs ?? 0) - (a.latestMs ?? 0))
     .slice(0, LIMIT);
 
 const StatusBadge = ({ status }) => {
@@ -173,7 +179,7 @@ const BottomPanel = ({ onClose, onMinimize, onMaximize, isMaximized, panelHeight
   const rows = useMemo(() => {
     const { key, direction } = sortConfig;
     const value = (a) => {
-      if (key === 'alarm_generated_time') return a.generatedMs ?? 0;
+      if (key === 'alarm_generated_time') return a.latestMs ?? 0;
       if (key === 'alarm_closed_time') return a.closedMs ?? 0;
       if (key === 'duration') return a.server_duration ?? '';
       return a[key] ?? '';
