@@ -22,6 +22,40 @@ import Draggable from 'react-draggable';
 import ExcelJS from 'exceljs';
 import CompanyLogo from '../assets/logo1.png';
 
+const ARCHIVE_COLUMNS = [
+  { key: 's_no', label: 'S No', width: '3%' },
+  { key: 'station_name', label: 'Station Name', width: '9%' },
+  { key: 'device_type', label: 'Device Type\n(5022/5040/5080)', width: '7%' },
+  { key: 'port_no', label: 'Port (# 1-8)', width: '6%' },
+  { key: 'port_status', label: 'Port Status\n(Up/Down)', width: '6%' },
+  { key: 'connected_to', label: 'Connected to', width: '10%' },
+  { key: 'nw_ring', label: 'NW Ring', width: '7%' },
+  { key: 'ip_address', label: 'IP Address', width: '8%' },
+  { key: 'alarm_generated_time', label: 'Alarm Generated Time\n(YYYY-MM-DD HH:MM:SS)', width: '11%' },
+  { key: 'alarm_closed_time', label: 'Alarm Closed Time\n(YYYY-MM-DD HH:MM:SS)', width: '11%' },
+  { key: 'duration', label: 'Alarm Duration\n(D:H:M:S)', width: '8%' },
+  { key: 'archived_at', label: 'Archived At', width: '14%' },
+];
+
+const formatAlarmTime = (value) => {
+  if (!value) return '';
+  const match = String(value).match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})/);
+  return match ? `${match[1]} ${match[2]}` : String(value);
+};
+
+const formatAlarmDuration = (value) => {
+  if (value === undefined || value === null || value === '' || String(value).toUpperCase() === 'N/A') return 'N/A';
+  const seconds = Number(value);
+  if (!Number.isFinite(seconds)) return String(value);
+  const total = Math.max(0, Math.floor(seconds));
+  return [
+    Math.floor(total / 86400),
+    Math.floor(total / 3600) % 24,
+    Math.floor(total / 60) % 60,
+    total % 60,
+  ].map((part) => String(part).padStart(2, '0')).join(':');
+};
+
 const ArchiveAlarms = ({ userName, isAdmin }) => {
   const [tableData, setTableData] = useState([]);
   const [tableStartDate, setTableStartDate] = useState(null);
@@ -43,17 +77,9 @@ const ArchiveAlarms = ({ userName, isAdmin }) => {
     direction: 'desc',
   });
   const [presetFilter, setPresetFilter] = useState('');
-  const [columnWidths, setColumnWidths] = useState({
-    node_name: '14%',
-    model: '12%',
-    ip_address: '12%',
-    // location: '10%',
-    category: '10%',
-    alarm_id: '10%',
-    status: '10%',
-    timestamp: '16%',
-    archived_at: '16%',
-  });
+  const [columnWidths, setColumnWidths] = useState(() =>
+    Object.fromEntries(ARCHIVE_COLUMNS.map(({ key, width }) => [key, width]))
+  );
   const [isResizing, setIsResizing] = useState(null);
   const [appliedFilters, setAppliedFilters] = useState({
     nodeName: '',
@@ -474,28 +500,15 @@ const ArchiveAlarms = ({ userName, isAdmin }) => {
 
     // ===== Table Columns =====
     worksheet.columns = [
-      { key: 'node_name', width: 22 },
-      { key: 'model', width: 16 },
-      { key: 'ip_address', width: 16 },
-     // { key: 'location', width: 14 },
-      { key: 'category', width: 14 },
-      { key: 'alarm_id', width: 14 },
-      { key: 'status', width: 12 },
-      { key: 'timestamp', width: 22 },
-      { key: 'archived_at', width: 22 },
+      { key: 's_no', width: 8 }, { key: 'station_name', width: 24 },
+      { key: 'device_type', width: 16 }, { key: 'port_no', width: 14 },
+      { key: 'port_status', width: 14 }, { key: 'connected_to', width: 28 },
+      { key: 'nw_ring', width: 18 }, { key: 'ip_address', width: 18 },
+      { key: 'alarm_generated_time', width: 23 }, { key: 'alarm_closed_time', width: 23 },
+      { key: 'duration', width: 18 }, { key: 'archived_at', width: 23 },
     ];
 
-    const headerRow = worksheet.addRow([
-      'Name',
-      'Model',
-      'IP Address',
-     // 'Location',
-      'Category',
-      'Port#',
-      'Status',
-      'Timestamp',
-      'Archived At',
-    ]);
+    const headerRow = worksheet.addRow(ARCHIVE_COLUMNS.map(({ label }) => label.replace('\n', ' ')));
 
     headerRow.eachCell((cell) => {
       cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
@@ -508,22 +521,23 @@ const ArchiveAlarms = ({ userName, isAdmin }) => {
 
     worksheet.autoFilter = {
       from: { row: headerRow.number, column: 1 },
-      to: { row: headerRow.number, column: 9 },
+      to: { row: headerRow.number, column: ARCHIVE_COLUMNS.length },
     };
 
     // ===== Data Rows =====
-    dataToExport.forEach((row) => {
+    dataToExport.forEach((row, index) => {
       const newRow = worksheet.addRow({
-        node_name: row.node_name || 'Unknown',
-        model: row.model || row.device_type || 'Unknown',
+        s_no: index + 1,
+        station_name: row.node_name || 'Unknown',
+        device_type: row.model || 'Unknown',
+        port_no: row.alarm_id || 'N/A',
+        port_status: row.status || 'N/A',
+        connected_to: row.connected_to || 'N/A',
+        nw_ring: row.nw_ring || 'N/A',
         ip_address: row.ip_address || 'N/A',
-      //  location: row.location || 'N/A',
-        category: row.category || 'N/A',
-        alarm_id: row.alarm_id || 'N/A',
-        status: row.status || 'N/A',
-        timestamp: row.timestamp
-          ? format(new Date(row.timestamp), 'yyyy-MM-dd HH:mm:ss')
-          : 'N/A',
+        alarm_generated_time: formatAlarmTime(row.alarm_generated_time),
+        alarm_closed_time: row.alarm_closed_time ? formatAlarmTime(row.alarm_closed_time) : (String(row.status || '').toUpperCase() === 'DOWN' ? 'Awaiting recovery' : ''),
+        duration: formatAlarmDuration(row.alarm_duration_time),
         archived_at: row.archived_at
           ? format(new Date(row.archived_at), 'yyyy-MM-dd HH:mm:ss')
           : 'N/A',
@@ -532,13 +546,13 @@ const ArchiveAlarms = ({ userName, isAdmin }) => {
       // Status color
       const normalizedStatus = (row.status || '').trim().toLowerCase();
       if (['down', 'off', 'fail', 'unreachable', 'invalid ip'].includes(normalizedStatus)) {
-        newRow.getCell('status').fill = {
+        newRow.getCell('port_status').fill = {
           type: 'pattern',
           pattern: 'solid',
           fgColor: { argb: 'FFEF5350' },
         };
       } else if (['up', 'on', 'alive'].includes(normalizedStatus)) {
-        newRow.getCell('status').fill = {
+        newRow.getCell('port_status').fill = {
           type: 'pattern',
           pattern: 'solid',
           fgColor: { argb: 'FF66BB6A' },
@@ -964,8 +978,10 @@ const ArchiveAlarms = ({ userName, isAdmin }) => {
     setTableData((prev) =>
       [...prev].sort((a, b) => {
         if (key === 'timestamp' || key === 'archived_at') {
-          const dateA = a[key] ? new Date(a[key]) : new Date(0);
-          const dateB = b[key] ? new Date(b[key]) : new Date(0);
+          const valueA = key === 'timestamp' ? a.latest_timestamp || a.timestamp : a.archived_at;
+          const valueB = key === 'timestamp' ? b.latest_timestamp || b.timestamp : b.archived_at;
+          const dateA = valueA ? new Date(valueA) : new Date(0);
+          const dateB = valueB ? new Date(valueB) : new Date(0);
           return direction === 'asc' ? dateA - dateB : dateB - dateA;
         }
         return direction === 'asc'
@@ -1173,24 +1189,12 @@ const ArchiveAlarms = ({ userName, isAdmin }) => {
               <div className="overflow-auto" style={{ maxHeight: '60vh' }}>
                 <div className="sticky top-0 z-10 bg-gradient-to-r from-cyan-600 to-cyan-600 text-white">
                   <div className="flex">
-                    {[
-                      { key: 'node_name', label: 'Name', width: columnWidths.node_name },
-                      { key: 'model', label: 'Model', width: columnWidths.model, mobileHidden: true },
-                      { key: 'ip_address', label: 'IP', width: columnWidths.ip_address, mobileHidden: true },
-                      // { key: 'location', label: 'Location', width: columnWidths.location },
-                      { key: 'category', label: 'Category', width: columnWidths.category },
-                      { key: 'alarm_id', label: 'Port#', width: columnWidths.alarm_id },
-                      { key: 'status', label: 'Status', width: columnWidths.status },
-                      { key: 'timestamp', label: 'Timestamp', width: columnWidths.timestamp },
-                      { key: 'archived_at', label: 'Archived At', width: columnWidths.archived_at },
-                    ].map(({ key, label, width, mobileHidden }) => (
+                    {ARCHIVE_COLUMNS.map(({ key, label, width }) => (
                       <div
                         key={key}
-                        className={`border-r border-gray-200 px-2 sm:px-4 py-1 sm:py-2 font-semibold text-left cursor-pointer flex items-center relative ${
-                          mobileHidden ? 'hidden sm:flex' : 'flex'
-                        }`}
+                        className="border-r border-gray-200 px-2 sm:px-3 py-1 sm:py-2 font-semibold text-left cursor-pointer flex items-center relative whitespace-pre-line"
                         style={{ width }}
-                        onClick={() => sortData(key)}
+                        onClick={() => sortData(key === 'alarm_generated_time' ? 'timestamp' : key)}
                       >
                         {label}
                         {sortConfig.key === key &&
@@ -1218,46 +1222,11 @@ const ArchiveAlarms = ({ userName, isAdmin }) => {
                         className="flex border-b border-gray-200 hover:bg-gray-100"
                         title={row.status}
                       >
-                        <div
-                          className="px-4 py-1 truncate border-r border-gray-200 text-sm text-gray-700"
-                          style={{ width: columnWidths.node_name }}
-                        >
-                          {row.node_name || 'Unknown'}
-                        </div>
-                        <div
-                          className="px-4 py-1 truncate border-r border-gray-200 text-sm text-gray-700 hidden sm:flex"
-                          style={{ width: columnWidths.model }}
-                        >
-                          {row.model || row.device_type || 'Unknown'}
-                        </div>
-                        <div
-                          className="px-4 py-1 truncate border-r border-gray-200 text-sm text-gray-700 hidden sm:flex"
-                          style={{ width: columnWidths.ip_address }}
-                        >
-                          {row.ip_address || 'N/A'}
-                        </div>
-                        {/* <div
-                          className="px-4 py-1 truncate border-r border-gray-200 text-sm text-gray-700"
-                          style={{ width: columnWidths.location }}
-                        >
-                          {row.location || 'N/A'}
-                        </div> */}
-                        <div
-                          className="px-4 py-1 truncate border-r border-gray-200 text-sm text-gray-700"
-                          style={{ width: columnWidths.category }}
-                        >
-                          {row.category || 'N/A'}
-                        </div>
-                        <div
-                          className="px-4 py-1 truncate border-r border-gray-200 text-sm text-gray-700"
-                          style={{ width: columnWidths.alarm_id }}
-                        >
-                          {row.alarm_id || 'N/A'}
-                        </div>
-                        <div
-                          className="px-4 py-1 truncate border-r border-gray-200 text-sm flex items-center space-x-2"
-                          style={{ width: columnWidths.status }}
-                        >
+                        <div className="px-2 py-1 truncate border-r border-gray-200 text-sm text-gray-700" style={{ width: columnWidths.s_no }}>{(currentPage - 1) * itemsPerPage + tableData.indexOf(row) + 1}</div>
+                        <div className="px-2 py-1 truncate border-r border-gray-200 text-sm text-gray-700" style={{ width: columnWidths.station_name }}>{row.node_name || 'Unknown'}</div>
+                        <div className="px-2 py-1 truncate border-r border-gray-200 text-sm text-gray-700" style={{ width: columnWidths.device_type }}>{row.model || 'Unknown'}</div>
+                        <div className="px-2 py-1 truncate border-r border-gray-200 text-sm text-gray-700" style={{ width: columnWidths.port_no }}>{row.alarm_id || 'N/A'}</div>
+                        <div className="px-2 py-1 truncate border-r border-gray-200 text-sm flex items-center space-x-2" style={{ width: columnWidths.port_status }}>
                           <span
                             className={`inline-flex items-center px-2 py-1 rounded-full text-xs font-medium ${
                               ['down', 'off', 'fail', 'unreachable', 'invalid ip'].includes(
@@ -1275,22 +1244,13 @@ const ArchiveAlarms = ({ userName, isAdmin }) => {
                             <span className="ml-1">{row.status || 'N/A'}</span>
                           </span>
                         </div>
-                        <div
-                          className="px-4 py-1 truncate border-r border-gray-200 text-sm text-gray-700"
-                          style={{ width: columnWidths.timestamp }}
-                        >
-                          {row.timestamp
-                            ? format(new Date(row.timestamp), 'MMM dd, yyyy HH:mm:ss')
-                            : 'N/A'}
-                        </div>
-                        <div
-                          className="px-4 py-1 truncate border-r border-gray-200 text-sm text-gray-700"
-                          style={{ width: columnWidths.archived_at }}
-                        >
-                          {row.archived_at
-                            ? format(new Date(row.archived_at), 'MMM dd, yyyy HH:mm:ss')
-                            : 'N/A'}
-                        </div>
+                        <div className="px-2 py-1 truncate border-r border-gray-200 text-sm text-gray-700" style={{ width: columnWidths.connected_to }}>{row.connected_to || 'N/A'}</div>
+                        <div className="px-2 py-1 truncate border-r border-gray-200 text-sm text-gray-700" style={{ width: columnWidths.nw_ring }}>{row.nw_ring || 'N/A'}</div>
+                        <div className="px-2 py-1 truncate border-r border-gray-200 text-sm text-gray-700" style={{ width: columnWidths.ip_address }}>{row.ip_address || 'N/A'}</div>
+                        <div className="px-2 py-1 truncate border-r border-gray-200 text-sm text-gray-700" style={{ width: columnWidths.alarm_generated_time }}>{formatAlarmTime(row.alarm_generated_time)}</div>
+                        <div className="px-2 py-1 truncate border-r border-gray-200 text-sm text-gray-700" style={{ width: columnWidths.alarm_closed_time }}>{row.alarm_closed_time ? formatAlarmTime(row.alarm_closed_time) : (String(row.status || '').toUpperCase() === 'DOWN' ? 'Awaiting recovery' : '')}</div>
+                        <div className="px-2 py-1 truncate border-r border-gray-200 text-sm text-gray-700" style={{ width: columnWidths.duration }}>{formatAlarmDuration(row.alarm_duration_time)}</div>
+                        <div className="px-2 py-1 truncate border-r border-gray-200 text-sm text-gray-700" style={{ width: columnWidths.archived_at }}>{row.archived_at ? format(new Date(row.archived_at), 'yyyy-MM-dd HH:mm:ss') : 'N/A'}</div>
                       </div>
                     ))}
 

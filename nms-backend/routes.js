@@ -3352,8 +3352,7 @@ if (nodeName) {
   });
 
     router.delete('/api/archive-alarms', authenticateToken, async (req, res) => {
-      const { category } = req.params;
-      const { name, fromDate, toDate, userId, password } = req.body;
+      const { nodeName, category, fromDate, toDate, userId, password } = req.body;
 
       console.log('delete.......');
       let client;
@@ -3369,7 +3368,9 @@ if (nodeName) {
         const valid = await bcrypt.compare(password, userRes.rows[0].password_hash);
         if (!valid) return res.status(401).json({ message: 'Incorrect password' });
 
-        if (fromDate && toDate && new Date(toDate) < new Date(fromDate))
+        if (!fromDate || !toDate)
+          return res.status(400).json({ message: 'fromDate and toDate are required' });
+        if (new Date(toDate) < new Date(fromDate))
           return res.status(400).json({ message: 'toDate must be after fromDate' });
 
         // const categories = category === 'all'
@@ -3391,13 +3392,19 @@ if (nodeName) {
             const params = [];
             let idx = 1;
 
-            if (name) { delQuery += ` AND LOWER("SourceName") = LOWER($${idx++})`; params.push(name); }
-            if (fromDate && toDate) {
-              delQuery += ` AND COALESCE(
-                NULLIF("FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'), "LastReportTime"
-              ) BETWEEN $${idx++} AND $${idx++}`;
-              params.push(fromDate, toDate);
+            if (nodeName) {
+              delQuery += ` AND LOWER("SourceName") = LOWER($${idx++})`;
+              params.push(nodeName);
             }
+            if (category) {
+              delQuery += ` AND "Category" ILIKE $${idx++}`;
+              params.push(category);
+            }
+            delQuery += ` AND GREATEST(
+              NULLIF("FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'),
+              "LastReportTime"
+            ) BETWEEN $${idx++} AND $${idx++}`;
+            params.push(fromDate, toDate);
 
             const resDel = await client.query(delQuery, params);
             totalDeletedCount += resDel.rowCount;
@@ -3409,7 +3416,7 @@ if (nodeName) {
             action: 'ARCHIVE_ALARM_DELETE',
             details: {
               category,
-              node_name: name || 'All',
+              node_name: nodeName || 'All',
               from_date: fromDate || null,
               to_date: toDate || null,
               deleted_count: totalDeletedCount,
@@ -3486,8 +3493,9 @@ if (nodeName) {
       }
 
       if (fromDate && toDate) {
-        whereClause += ` AND COALESCE(
-          NULLIF("FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'), "LastReportTime"
+        whereClause += ` AND GREATEST(
+          NULLIF("FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'),
+          "LastReportTime"
         ) BETWEEN $${idx++} AND $${idx++}`;
         params.push(fromDate, toDate);
       }
@@ -3524,18 +3532,29 @@ if (nodeName) {
       // `;
        let query = `
       SELECT
-        "id",
-        "SourceName"      AS node_name,
-        "DeviceType"      AS model,       
-        "IPAddress"       AS ip_address,      
-        "Category"        AS category,
-        "AlarmID"         AS alarm_id,
-        "Status"          AS status,
-        "FirstReportTime" AS timestamp,
-        "archived_at"
-      FROM unified_alarm_tb_archive
+        alarm."id",
+        alarm."SourceName" AS node_name,
+        alarm."DeviceType" AS model,
+        alarm."IPAddress" AS ip_address,
+        alarm."Category" AS category,
+        alarm."AlarmID" AS alarm_id,
+        alarm."Status" AS status,
+        alarm."FirstReportTime" AS timestamp,
+        CASE WHEN alarm."FirstReportTime" = TIMESTAMP '0001-01-01 00:00:00' THEN NULL
+          ELSE to_char(alarm."FirstReportTime", 'YYYY-MM-DD HH24:MI:SS') END AS alarm_generated_time,
+        to_char(alarm."LastReportTime", 'YYYY-MM-DD HH24:MI:SS') AS alarm_closed_time,
+        alarm."time_duration" AS alarm_duration_time,
+        COALESCE(location.name, 'N/A') AS nw_ring,
+        'N/A' AS connected_to,
+        GREATEST(NULLIF(alarm."FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'), alarm."LastReportTime") AS latest_timestamp,
+        alarm."archived_at"
+      FROM unified_alarm_tb_archive AS alarm
+      LEFT JOIN hierarchical_items AS device
+        ON device.name = alarm."SourceName" AND device.type = 'device'
+      LEFT JOIN hierarchical_items AS location
+        ON location.id = device.parent_id AND location.type = 'location'
       ${whereClause}
-      ORDER BY "FirstReportTime" DESC, "id" DESC
+      ORDER BY latest_timestamp DESC NULLS LAST, alarm."id" DESC
     `;
 
       if (proceed === 'true') {
@@ -3550,6 +3569,12 @@ if (nodeName) {
         alarm_id: a.alarm_id || 'N/A',
         status: a.status || 'N/A',
         timestamp: a.timestamp,
+        alarm_generated_time: a.alarm_generated_time,
+        alarm_closed_time: a.alarm_closed_time,
+        alarm_duration_time: a.alarm_duration_time,
+        connected_to: a.connected_to || 'N/A',
+        nw_ring: a.nw_ring || 'N/A',
+        latest_timestamp: a.latest_timestamp,
         ip_address: a.ip_address || 'N/A',
         // location: a.Location || 'N/A',
         category: a.category || 'N/A',
@@ -3953,8 +3978,9 @@ if (nodeName) {
         }
 
         if (fromDate && toDate) {
-          whereClause += ` AND COALESCE(
-            NULLIF("FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'), "LastReportTime"
+          whereClause += ` AND GREATEST(
+            NULLIF("FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'),
+            "LastReportTime"
           ) BETWEEN $${paramIndex++} AND $${paramIndex++}`;
           params.push(fromDate, toDate);
         }
@@ -3965,21 +3991,50 @@ if (nodeName) {
         const totalRecords = parseInt(countResult.rows[0].count, 10);
         const totalPages = Math.ceil(totalRecords / pageSizeNum) || 1;
 
+        const sortExpressions = {
+          timestamp: `GREATEST(
+            NULLIF(alarm."FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'), alarm."LastReportTime"
+          )`,
+          archived_at: 'alarm."archived_at"',
+          node_name: 'alarm."SourceName"',
+          model: 'alarm."DeviceType"',
+          ip_address: 'alarm."IPAddress"',
+          category: 'alarm."Category"',
+          alarm_id: 'alarm."AlarmID"',
+          status: 'alarm."Status"',
+        };
+        const orderExpression = sortExpressions[sortBy] || sortExpressions.timestamp;
+        const orderDirection = String(sortOrder).toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
+
         // Main query
         const query = `
           SELECT
-            "id",
-            "SourceName"      AS node_name,
-            "DeviceType"      AS model,           
-            "IPAddress"       AS ip_address,           
-            "Category"        AS category,
-            "AlarmID"         AS alarm_id,
-            "Status"          AS status,
-            "FirstReportTime" AS timestamp,
-            "archived_at"
-          FROM ${table}
+            alarm."id",
+            alarm."SourceName"      AS node_name,
+            alarm."DeviceType"      AS model,
+            alarm."IPAddress"       AS ip_address,
+            alarm."Category"        AS category,
+            alarm."AlarmID"         AS alarm_id,
+            alarm."Status"          AS status,
+            alarm."FirstReportTime" AS timestamp,
+            CASE WHEN alarm."FirstReportTime" = TIMESTAMP '0001-01-01 00:00:00' THEN NULL
+              ELSE to_char(alarm."FirstReportTime", 'YYYY-MM-DD HH24:MI:SS') END AS alarm_generated_time,
+            to_char(alarm."LastReportTime", 'YYYY-MM-DD HH24:MI:SS') AS alarm_closed_time,
+            alarm."time_duration" AS alarm_duration_time,
+            COALESCE(location.name, 'N/A') AS nw_ring,
+            'N/A' AS connected_to,
+            GREATEST(
+              NULLIF(alarm."FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'),
+              alarm."LastReportTime"
+            ) AS latest_timestamp,
+            alarm."archived_at"
+          FROM ${table} AS alarm
+          LEFT JOIN hierarchical_items AS device
+            ON device.name = alarm."SourceName" AND device.type = 'device'
+          LEFT JOIN hierarchical_items AS location
+            ON location.id = device.parent_id AND location.type = 'location'
           ${whereClause}
-          ORDER BY "FirstReportTime" DESC, "id" DESC
+          ORDER BY ${orderExpression} ${orderDirection} NULLS LAST, alarm."id" DESC
           LIMIT $${paramIndex++} OFFSET $${paramIndex}
         `;
 
@@ -3995,6 +4050,12 @@ if (nodeName) {
           alarm_id: row.alarm_id || 'N/A',
           status: row.status || 'N/A',
           timestamp: row.timestamp,
+          alarm_generated_time: row.alarm_generated_time,
+          alarm_closed_time: row.alarm_closed_time,
+          alarm_duration_time: row.alarm_duration_time,
+          connected_to: row.connected_to || 'N/A',
+          nw_ring: row.nw_ring || 'N/A',
+          latest_timestamp: row.latest_timestamp,
           archived_at: row.archived_at,
         }));
 
