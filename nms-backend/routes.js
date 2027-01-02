@@ -1509,349 +1509,224 @@ if (nodeName) {
   });
 
   router.get("/api/alarm-log", authenticateToken, async (req, res) => {
-  const { startDate, endDate, node_name, device_model, alarmType, timeAggregation } = req.query;
+    const {
+      startDate,
+      endDate,
+      node_name,
+      device_model,
+      alarmType,
+      timeAggregation,
+    } = req.query;
 
-  // Values that exist in the Category column
-  const allowedTypes = ["Optical", "Ethernet", "E1"];
+    const allowedTypes = ["Optical", "Ethernet", "E1"];
+    const validAggregations = ["daily", "weekly", "monthly", "custom"];
 
-  if (!alarmType || !allowedTypes.includes(alarmType)) {
-    return res.status(400).json({
-      error: `Invalid or missing alarmType. Allowed: ${allowedTypes.join(", ")}`,
-    });
-  }
-
-  const validAggregations = ["daily", "weekly", "monthly", "custom"];
-  if (!timeAggregation || !validAggregations.includes(timeAggregation)) {
-    return res.status(400).json({ error: "Invalid or missing timeAggregation parameter" });
-  }
-
-  if (!startDate || !endDate) {
-    return res.status(400).json({ error: "startDate and endDate are required" });
-  }
-
-  const diffDays = (new Date(endDate) - new Date(startDate)) / (1000 * 60 * 60 * 24);
-  if (timeAggregation === "custom" && diffDays > 31) {
-    return res.status(400).json({ error: "Custom date range cannot exceed 31 days" });
-  }
-
-  let client;
-  let query; // declare outside so we can log it on error
-
-  try {
-    client = await pool.connect();
-
-    // FirstReportTime is already timestamp → no cast needed
-    let groupByClause = "";
-    if (timeAggregation === "daily") {
-      groupByClause = `TO_CHAR("FirstReportTime", 'HH24:00')`;
-    } else if (timeAggregation === "weekly" || timeAggregation === "custom") {
-      groupByClause = `TO_CHAR("FirstReportTime", 'YYYY-MM-DD')`;
-    } else if (timeAggregation === "monthly") {
-      groupByClause = `TO_CHAR("FirstReportTime", 'DD')`;
-    }
-
-    const statusUp = ["up"];
-    const statusDown = ["down"];
-
-    query = `
-      SELECT 
-        ${groupByClause} AS time_period,
-        SUM(CASE WHEN LOWER(TRIM("Status")) IN (${statusUp.map((_, i) => `$${i + 1}`).join(", ")}) THEN 1 ELSE 0 END) AS up_count,
-        SUM(CASE WHEN LOWER(TRIM("Status")) IN (${statusDown.map((_, i) => `$${statusUp.length + i + 1}`).join(", ")}) THEN 1 ELSE 0 END) AS down_count
-      FROM unified_alarm_tb
-    `;
-
-    const params = [];
-    const conditions = [];
-
-    // Filter by Category (this is the correct column)
-    conditions.push(`"Category" = $${statusUp.length + statusDown.length + 1}`);
-    params.push(alarmType);
-
-    // Date range
-    conditions.push(
-      `"FirstReportTime" BETWEEN $${statusUp.length + statusDown.length + 2} AND $${statusUp.length + statusDown.length + 3}`
-    );
-    params.push(startDate, endDate);
-
-    // Optional node filter
-    if (node_name && node_name !== "All Nodes") {
-      conditions.push(`"IPAddress" = $${statusUp.length + statusDown.length + conditions.length + 1}`);
-      params.push(node_name);
-    }
-
-    // Optional DeviceType filter
-    if (device_model && device_model !== "All") {
-      conditions.push(`"DeviceType" = $${statusUp.length + statusDown.length + conditions.length + 1}`);
-      params.push(device_model);
-    }
-
-    if (conditions.length > 0) {
-      query += " WHERE " + conditions.join(" AND ");
-    }
-
-    query += ` GROUP BY ${groupByClause} ORDER BY MIN("FirstReportTime") ASC`;
-
-    // Prepend status values for the placeholders
-    const statusParams = [...statusUp, ...statusDown];
-    params.unshift(...statusParams);
-
-    const result = await client.query(query, params);
-    const rows = result.rows;
-
-    // ---------- Format response (same shape as before) ----------
-    let labels = [];
-    let upData = [];
-    let downData = [];
-
-    if (timeAggregation === "daily") {
-      labels = Array.from({ length: 24 }, (_, i) => `${String(i).padStart(2, "0")}:00`);
-      const dataMap = {};
-      rows.forEach((row) => {
-        dataMap[row.time_period] = {
-          up: parseInt(row.up_count, 10) || 0,
-          down: parseInt(row.down_count, 10) || 0,
-        };
-      });
-      labels.forEach((label) => {
-        const data = dataMap[label] || { up: 0, down: 0 };
-        upData.push(data.up);
-        downData.push(data.down);
-      });
-    } else if (timeAggregation === "weekly" || timeAggregation === "custom") {
-      labels = rows.map((row) => row.time_period);
-      upData = rows.map((row) => parseInt(row.up_count, 10) || 0);
-      downData = rows.map((row) => parseInt(row.down_count, 10) || 0);
-    } else if (timeAggregation === "monthly") {
-      labels = Array.from({ length: 31 }, (_, i) => `${i + 1}`);
-      const dataMap = {};
-      rows.forEach((row) => {
-        dataMap[row.time_period] = {
-          up: parseInt(row.up_count, 10) || 0,
-          down: parseInt(row.down_count, 10) || 0,
-        };
-      });
-      labels.forEach((label) => {
-        const data = dataMap[label] || { up: 0, down: 0 };
-        upData.push(data.up);
-        downData.push(data.down);
+    if (!alarmType || !allowedTypes.includes(alarmType)) {
+      return res.status(400).json({
+        error: `Invalid or missing alarmType. Allowed: ${allowedTypes.join(", ")}`,
       });
     }
 
-    res.json({
-      labels,
-      datasets: [
-        {
-          label: "Up Alarms",
-          data: upData,
-          backgroundColor: "#5CB338",
-          hoverBackgroundColor: "#3E8E41",
-          borderWidth: 1,
-          borderColor: "#fff",
-        },
-        {
-          label: "Down Alarms",
-          data: downData,
-          backgroundColor: "#E52020",
-          hoverBackgroundColor: "#B91C1C",
-          borderWidth: 1,
-          borderColor: "#fff",
-        },
-      ],
-    });
-  } catch (err) {
-    console.error("=== FULL ERROR ===");
-    console.error(err);
-    console.error("Message:", err.message);
-    if (query) console.error("Query that failed:", query);
+    if (!timeAggregation || !validAggregations.includes(timeAggregation)) {
+      return res.status(400).json({
+        error: "Invalid or missing timeAggregation parameter",
+      });
+    }
 
-    logger.error(`Error fetching aggregated alarms from unified_alarm_tb: ${err.message}`);
-    res.status(500).json({
-      error: "Failed to fetch aggregated alarms from unified_alarm_tb",
-      details: err.message,
-    });
-  } finally {
-    if (client) client.release();
-  }
-});
+    if (!startDate || !endDate) {
+      return res.status(400).json({
+        error: "startDate and endDate are required",
+      });
+    }
 
-  
-  // router.get("/api/alarm-log", authenticateToken, async (req, res) => {
-  //   const { status, startDate, endDate, node_name, device_model, alarmType, timeAggregation } = req.query;
+    const start = new Date(startDate);
+    const end = new Date(endDate);
 
-  //   // Map alarmType to the corresponding table
-  //   const tableMap = {
-  //     optical: 'optical_alarm_tb',
-  //     rasta: 'rasta_alarm_tb',
-  //     io: 'alarm_tb',
-  //     slot: 'slotstatus_tb',
-  //     icmp: 'status_tb',
-  //     forcepickup: 'forcepickup_alarm_tb',
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || start > end) {
+      return res.status(400).json({
+        error: "Invalid date range",
+      });
+    }
 
-  //   };
+    const diffDays = (end - start) / (1000 * 60 * 60 * 24);
+
+    if (timeAggregation === "custom" && diffDays > 31) {
+      return res.status(400).json({
+        error: "Custom date range cannot exceed 31 days",
+      });
+    }
+
+    let client;
+    let query;
+
+    try {
+      client = await pool.connect();
+
+      // Use FirstReportTime; if NULL, fall back to LastReportTime.
+      // const reportTime = `COALESCE("FirstReportTime", "LastReportTime")`;
+  const reportTime = `
+    COALESCE(
+      NULLIF("FirstReportTime", TIMESTAMP '0001-01-01 00:00:00'),
+      NULLIF("LastReportTime", TIMESTAMP '0001-01-01 00:00:00')
+    )
+  `;
+
+      let groupByClause = "";
+
+      if (timeAggregation === "daily") {
+        groupByClause = `TO_CHAR(${reportTime}, 'HH24:00')`;
+      } else if (
+        timeAggregation === "weekly" ||
+        timeAggregation === "custom"
+      ) {
+        groupByClause = `TO_CHAR(${reportTime}, 'YYYY-MM-DD')`;
+      } else if (timeAggregation === "monthly") {
+        groupByClause = `TO_CHAR(${reportTime}, 'DD')`;
+      }
+
+      const params = ["up", "down", alarmType, startDate, endDate];
+
+      const conditions = [
+        `"Category" = $3`,
+        `${reportTime} BETWEEN $4 AND $5`,
+      ];
+
+      // Optional node filter
+      if (node_name && node_name !== "All Nodes") {
+        params.push(node_name);
+        conditions.push(`"IPAddress" = $${params.length}`);
+      }
+
+      // Optional DeviceType filter
+      if (device_model && device_model !== "All") {
+        params.push(device_model);
+        conditions.push(`"DeviceType" = $${params.length}`);
+      }
+
+      query = `
+        SELECT
+          ${groupByClause} AS time_period,
+
+          SUM(
+            CASE
+              WHEN LOWER(TRIM("Status")) = $1 THEN 1
+              ELSE 0
+            END
+          ) AS up_count,
+
+          SUM(
+            CASE
+              WHEN LOWER(TRIM("Status")) = $2 THEN 1
+              ELSE 0
+            END
+          ) AS down_count
+
+        FROM unified_alarm_tb
+
+        WHERE ${conditions.join(" AND ")}
+          AND ${reportTime} IS NOT NULL
+
+        GROUP BY ${groupByClause}
+        ORDER BY MIN(${reportTime}) ASC
+      `;
+
+      const result = await client.query(query, params);
+      const rows = result.rows;
+
+      // Format response
+      let labels = [];
+      let upData = [];
+      let downData = [];
+
+      if (timeAggregation === "daily") {
+        labels = Array.from(
+          { length: 24 },
+          (_, i) => `${String(i).padStart(2, "0")}:00`
+        );
+
+        const dataMap = {};
+
+        rows.forEach((row) => {
+          dataMap[row.time_period] = {
+            up: parseInt(row.up_count, 10) || 0,
+            down: parseInt(row.down_count, 10) || 0,
+          };
+        });
+
+        labels.forEach((label) => {
+          const data = dataMap[label] || { up: 0, down: 0 };
+          upData.push(data.up);
+          downData.push(data.down);
+        });
+
+      } else if (
+        timeAggregation === "weekly" ||
+        timeAggregation === "custom"
+      ) {
+        labels = rows.map((row) => row.time_period);
+        upData = rows.map((row) => parseInt(row.up_count, 10) || 0);
+        downData = rows.map((row) => parseInt(row.down_count, 10) || 0);
+
+      } else if (timeAggregation === "monthly") {
+        labels = Array.from({ length: 31 }, (_, i) => `${i + 1}`);
+
+        const dataMap = {};
+
+        rows.forEach((row) => {
+          dataMap[row.time_period] = {
+            up: parseInt(row.up_count, 10) || 0,
+            down: parseInt(row.down_count, 10) || 0,
+          };
+        });
+
+        labels.forEach((label) => {
+          const data = dataMap[label] || { up: 0, down: 0 };
+          upData.push(data.up);
+          downData.push(data.down);
+        });
+      }
+
+      return res.json({
+        labels,
+        datasets: [
+          {
+            label: "Up Alarms",
+            data: upData,
+            backgroundColor: "#5CB338",
+            hoverBackgroundColor: "#3E8E41",
+            borderWidth: 1,
+            borderColor: "#fff",
+          },
+          {
+            label: "Down Alarms",
+            data: downData,
+            backgroundColor: "#E52020",
+            hoverBackgroundColor: "#B91C1C",
+            borderWidth: 1,
+            borderColor: "#fff",
+          },
+        ],
+      });
+
+    } catch (err) {
+      console.error("=== FULL ERROR ===");
+      console.error(err);
+      if (query) console.error("Query that failed:", query);
+
+      logger.error(
+        `Error fetching aggregated alarms: ${err.message}`
+      );
+
+      return res.status(500).json({
+        error: "Failed to fetch aggregated alarms",
+        details: err.message,
+      });
+
+    } finally {
+      if (client) client.release();
+    }
+  });
     
-
-  //   // Validate alarmType
-  //   if (!alarmType || !tableMap[alarmType]) {
-  //     return res.status(400).json({ error: 'Invalid or missing alarmType parameter' });
-  //   }
-
-  //   const table = tableMap[alarmType];
-
-  //   // Validate timeAggregation
-  //   const validAggregations = ['daily', 'weekly', 'monthly', 'custom'];
-  //   if (!timeAggregation || !validAggregations.includes(timeAggregation)) {
-  //     return res.status(400).json({ error: 'Invalid or missing timeAggregation parameter' });
-  //   }
-
-  //   // Validate date parameters
-  //   if (!startDate || !endDate) {
-  //     return res.status(400).json({ error: 'startDate and endDate are required' });
-  //   }
-
-  //   // Enforce 31-day limit for custom range
-  //   const diffDays = (new Date(endDate) - new Date(startDate)) / (1000 * 60 * 60 * 24);
-  //   if (timeAggregation === 'custom' && diffDays > 31) {
-  //     return res.status(400).json({ error: 'Custom date range cannot exceed 31 days' });
-  //   }
-
-  //   let client;
-  //   try {
-  //     // Connect to PostgreSQL
-  //     client = await pool.connect();
-
-  //     // Build the SQL query for aggregated counts
-  //     let query;
-  //     const params = [];
-  //     let groupByClause = '';
-
-  //     // Adjust GROUP BY based on timeAggregation for PostgreSQL
-  //     if (timeAggregation === 'daily') {
-  //       groupByClause = `TO_CHAR("FirstReportTime", 'HH24:00')`;
-  //     } else if (timeAggregation === 'weekly' || timeAggregation === 'custom') {
-  //       groupByClause = `TO_CHAR("FirstReportTime", 'YYYY-MM-DD')`;
-  //     } else if (timeAggregation === 'monthly') {
-  //       groupByClause = `TO_CHAR("FirstReportTime", 'DD')`;
-  //     }
-
-  //     // Handle status values
-  //     let statusUp = [];
-  //     let statusDown = [];
-
-  //     if (alarmType === 'io') {
-  //       statusUp = ['up', 'on'];
-  //       statusDown = ['down', 'off'];
-  //     } else if (alarmType === 'slot') {
-  //       statusUp = ['pass'];
-  //       statusDown = ['fail'];
-  //     } else if (alarmType === 'icmp') {
-  //       statusUp = ['alive'];
-  //       statusDown = ['unreachable'];
-  //     } else if (alarmType === 'forcepickup') {
-  //       statusUp = ['on'];
-  //       statusDown = ['off'];
-  //     } else {
-  //       statusUp = ['up'];
-  //       statusDown = ['down'];
-  //     }
-
-  //     // Build the query with PostgreSQL placeholders
-  //     query = `
-  //       SELECT 
-  //         ${groupByClause} AS time_period,
-  //         SUM(CASE WHEN LOWER(TRIM("Status")) IN (${statusUp.map((_, i) => `$${i + 1}`).join(', ')}) THEN 1 ELSE 0 END) AS up_count,
-  //         SUM(CASE WHEN LOWER(TRIM("Status")) IN (${statusDown.map((_, i) => `$${statusUp.length + i + 1}`).join(', ')}) THEN 1 ELSE 0 END) AS down_count
-  //       FROM ${table}
-  //     `;
-
-  //     let conditions = [];
-  //     if (startDate && endDate) {
-  //       conditions.push(`"FirstReportTime" BETWEEN $${statusUp.length + statusDown.length + 1} AND $${statusUp.length + statusDown.length + 2}`);
-  //       params.push(startDate, endDate);
-  //     }
-  //     if (node_name && node_name !== "All Nodes") {
-  //       conditions.push(`"IPAddress" = $${statusUp.length + statusDown.length + conditions.length + 1}`);
-  //       params.push(node_name);
-  //     }
-
-  //     if (conditions.length > 0) {
-  //       query += " WHERE " + conditions.join(" AND ");
-  //     }
-
-  //     query += ` GROUP BY ${groupByClause} ORDER BY MIN("FirstReportTime") ASC`;
-
-  //     // Add status values to params
-  //     const statusParams = [...statusUp, ...statusDown];
-  //     params.unshift(...statusParams);
-
-  //     // Execute the query
-  //     const result = await client.query(query, params);
-  //     const rows = result.rows;
-
-  //     // Format the response to include labels and counts
-  //     let labels = [];
-  //     let upData = [];
-  //     let downData = [];
-
-  //     if (timeAggregation === 'daily') {
-  //       // Generate 24-hour labels
-  //       labels = Array.from({ length: 24 }, (_, i) => `${String(i).padStart(2, '0')}:00`);
-  //       const dataMap = {};
-  //       rows.forEach(row => {
-  //         dataMap[row.time_period] = { up: parseInt(row.up_count, 10), down: parseInt(row.down_count, 10) };
-  //       });
-  //       labels.forEach(label => {
-  //         const data = dataMap[label] || { up: 0, down: 0 };
-  //         upData.push(data.up);
-  //         downData.push(data.down);
-  //       });
-  //     } else if (timeAggregation === 'weekly' || timeAggregation === 'custom') {
-  //       labels = rows.map(row => row.time_period);
-  //       upData = rows.map(row => parseInt(row.up_count, 10));
-  //       downData = rows.map(row => parseInt(row.down_count, 10));
-  //     } else if (timeAggregation === 'monthly') {
-  //       // Generate labels for days of the month (1 to 31)
-  //       labels = Array.from({ length: 31 }, (_, i) => `${i + 1}`);
-  //       const dataMap = {};
-  //       rows.forEach(row => {
-  //         dataMap[row.time_period] = { up: parseInt(row.up_count, 10), down: parseInt(row.down_count, 10) };
-  //       });
-  //       labels.forEach(label => {
-  //         const data = dataMap[label] || { up: 0, down: 0 };
-  //         upData.push(data.up);
-  //         downData.push(data.down);
-  //       });
-  //     }
-
-  //     res.json({
-  //       labels,
-  //       datasets: [
-  //         {
-  //           label: 'Up Alarms',
-  //           data: upData,
-  //           backgroundColor: '#5CB338',
-  //           hoverBackgroundColor: '#3E8E41',
-  //           borderWidth: 1,
-  //           borderColor: '#fff',
-  //         },
-  //         {
-  //           label: 'Down Alarms',
-  //           data: downData,
-  //           backgroundColor: '#E52020',
-  //           hoverBackgroundColor: '#B91C1C',
-  //           borderWidth: 1,
-  //           borderColor: '#fff',
-  //         },
-  //       ],
-  //     });
-  //   } catch (err) {
-  //     logger.error(`Error fetching aggregated alarms from ${table}: ${err.message}`);
-  //     res.status(500).json({ error: `Failed to fetch aggregated alarms from ${table}` });
-  //   } finally {
-  //     if (client) client.release();
-  //   }
-  // });
-
   router.get("/api/hierarchical-data/:id", authenticateToken, async (req, res) => {  
     const nodeId = req.params.id;
     res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");   
