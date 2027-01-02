@@ -289,11 +289,11 @@ const BottomPanel = ({ onClose, onMinimize, onMaximize, isMaximized, panelHeight
         ) : (
           <div className="flex-grow overflow-x-auto overflow-y-hidden">
             <div ref={tableRef} style={{ width: `${total}%`, minWidth: total * PX_PER_PERCENT }}>
-              <div className="flex bg-gray-800 text-white font-semibold text-xs">
+              <div className="flex items-center bg-gray-800 text-white font-semibold text-xs">
                 {COLUMNS.map(({ key, label }) => (
                   <div
                     key={key}
-                    className="px-3 py-1 cursor-pointer border-r border-gray-600 relative select-none shrink-0 text-center whitespace-pre-line"
+                    className="flex items-center justify-center px-3 py-1 cursor-pointer border-r border-gray-600 relative select-none shrink-0 text-center whitespace-pre-line"
                     style={{ width: toShare(widths[key], total) }}
                     onClick={() => sortData(key)}
                   >
@@ -307,7 +307,6 @@ const BottomPanel = ({ onClose, onMinimize, onMaximize, isMaximized, panelHeight
                   </div>
                 ))}
               </div>
-
               <List
                 height={listHeight}
                 itemCount={rows.length}
