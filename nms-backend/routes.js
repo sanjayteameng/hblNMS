@@ -298,338 +298,136 @@ await new Promise((resolve, reject) => {
     }
   });
 
-  router.patch("/api/hierarchical-data/:nodeId", authenticateToken, authorizePrivilege("HP"), async (req, res) => {
-    const nodeId = parseInt(req.params.nodeId, 10);
 
- //console.log("nodeId..",nodeId);
-    const {
-      name,
-     // type,
-    //  parent_id,
-     // description,
-      //ip_address,
-      station_ip,
-      x_coordinate,
-      y_coordinate,
-      community,
-      device_type,
-      //device_type,
-      model,
-      division_name,
-      // station_primary_id,
-      // station_mode,
-      // no_of_client_stations,
-      // server_type,
-      // standby_ip,
-      // standby_id,
-      // mapped,
-      // mapped_to_node_id,
-      // mapped_to_standby_id,
-    } = req.body;
+  router.patch(
+    "/api/hierarchical-data/:nodeId",
+    authenticateToken,
+    authorizePrivilege("HP"),
+    async (req, res) => {
+      const nodeId = Number.parseInt(req.params.nodeId, 10);
 
- console.log("1.............");
- console.log(req.body);
-  console.log("2.............");
-
-    let client;
-    try {
-      client = await pool.connect();
-  
-   // try {
-
-       
-      const currentNode = await dbGetAsync(
-        "SELECT id, name, type, ip_address FROM hierarchical_items WHERE id = $1",
-        [nodeId]
-      );
-
-      if (!currentNode) {
-        logger.error(`PATCH failed: Node ID ${nodeId} not found`);
-        return res.status(404).json({ error: "Node not found" });
+      if (!Number.isInteger(nodeId)) {
+        return res.status(400).json({ error: "Invalid node ID" });
       }
 
+      let client;
 
-      const originalName = currentNode.name;
-      const originalIpAddress = currentNode.ip_address;
-     // const originalStationPrimaryId = currentNode.station_primary_id;
-      const isDevice = currentNode.type === "device";
-//      console.log("5.............");
-//  console.log(originalName);
-//  console.log(originalIpAddress);
+      try {
+        client = await pool.connect();
 
-//   console.log(nodeId);
-//  console.log(name);
+        // Get existing node
+        const currentResult = await client.query(
+          `SELECT * FROM hierarchical_items WHERE id = $1`,
+          [nodeId]
+        );
 
-//   console.log(type);
-//  console.log(ip_address);
-
-
-
-      // if (name || ip_address) {
-      //   const existing = await dbGetAsync(
-      //     `SELECT id, name, ip_address
-      //     FROM hierarchical_items
-      //     WHERE (
-      //       (name = $1 AND type = $2) OR
-      //       (ip_address = $3 AND ip_address IS NOT NULL)
-      //     )
-      //     AND id != $4`,
-      //     [
-      //       name || originalName,
-      //       type || currentNode.type,
-      //       ip_address || originalIpAddress,
-      //       nodeId
-      //     ]
-      //   );
-
-
-      //   if (existing) {
-      //     if (existing.name === name) {
-      //       logger.error(`PATCH failed: Duplicate name ${name}`);
-      //       return res.status(409).json({ message: "A node with this name already exists" });
-      //     }
-
-      //     if (existing.ip_address === ip_address) {
-      //       logger.error(`PATCH failed: Duplicate ip_address ${ip_address}`);
-      //       return res.status(409).json({ message: "A node with this IP address already exists" });
-      //     }
-      //   }
-      // }
-
-
-console.log(station_ip);
- console.log(x_coordinate);
- console.log(y_coordinate);
-console.log(community);
-console.log(model);
-console.log(division_name);
-
-console.log(originalName);
-console.log(originalIpAddress);
-
-
-      //   await client.query(
-      // division_name,
-      //         "UPDATE hierarchical_items SET ip_address = $1, x_coordinate = $2,  y_coordinate= $3,  community= $4, device_model= $5, division_name= $6, WHERE node_name = $7 AND ip_address = $8",
-      //         [ip_address, x_coordinate, y_coordinate, community, model, division_name, originalName, originalIpAddress]
-      //       );
-
-//  await withTransaction(async (client) => {
-        if(x_coordinate == undefined || y_coordinate == undefined)
-        {
-
-          await client.query(
-          `UPDATE hierarchical_items
-          SET ip_address = $1,     
-          community = $2,
-          device_model = $3,
-          device_type = $4,
-          division_name = $5,
-          name = $6
-          WHERE name = $7
-          AND ip_address = $8`,
-          [
-          station_ip,  
-          community,
-          model,
-          device_type,
-          division_name,
-          name,
-          originalName,
-          originalIpAddress
-          ]
-          );
-
+        if (currentResult.rowCount === 0) {
+          return res.status(404).json({ error: "Node not found" });
         }
-        else 
-        {
 
-           await client.query(
-          `UPDATE hierarchical_items
-          SET x_coordinate = $1,     
-          y_coordinate = $2
-          WHERE name = $3
-          AND ip_address = $4`,
-          [
-          x_coordinate,  
-          y_coordinate,          
-          originalName,
-          originalIpAddress
-          ]
-          );
+        const currentNode = currentResult.rows[0];
 
+        const originalName = currentNode.name;
+        const originalIpAddress = currentNode.ip_address;
+
+        // Map frontend fields to database columns
+        const fieldMap = {
+          name: "name",
+          ip_address : "ip_address",
+          community: "community",
+          device_type: "device_type",
+          model: "device_model",
+          division_name: "division_name",
+          x_coordinate: "x_coordinate",
+          y_coordinate: "y_coordinate",
+        };
+
+        const updateFields = [];
+        const values = [];
+
+        for (const [requestField, databaseField] of Object.entries(fieldMap)) {
+          if (req.body[requestField] !== undefined) {
+            values.push(req.body[requestField]);
+            updateFields.push(
+              `${databaseField} = $${values.length}`
+            );
+          }
         }
-//  });
 
+        if (updateFields.length === 0) {
+          return res.status(400).json({
+            error: "No fields provided for update",
+          });
+        }
 
-      // const updateFields = [];
-      // const values = [];
-      // let paramIndex = 1;
+        // Update using primary key
+        values.push(nodeId);
 
-      // if (name !== undefined) {
-      //   updateFields.push(`name = $${paramIndex++}`);
-      //   values.push(name);
-      // }
-      // if (type !== undefined) {
-      //   updateFields.push(`type = $${paramIndex++}`);
-      //   values.push(type);
-      // }
-      
-      // if (description !== undefined) {
-      //   updateFields.push(`description = $${paramIndex++}`);
-      //   values.push(description);
-      // }
-      // if (ip_address !== undefined) {
-      //   updateFields.push(`ip_address = $${paramIndex++}`);
-      //   values.push(ip_address);
-      // }
-      // if (x_coordinate !== undefined) {
-      //   updateFields.push(`x_coordinate = $${paramIndex++}`);
-      //   values.push(x_coordinate);
-      // }
-      // if (y_coordinate !== undefined) {
-      //   updateFields.push(`y_coordinate = $${paramIndex++}`);
-      //   values.push(y_coordinate);
-      // }
-      // if (community !== undefined) {
-      //   updateFields.push(`community = $${paramIndex++}`);
-      //   values.push(community);
-      // }
-      // if (device_type !== undefined) {
-      //   updateFields.push(`device_type = $${paramIndex++}`);
-      //   values.push(device_type);
-      // }
-      // if (device_model !== undefined) {
-      //   updateFields.push(`device_model = $${paramIndex++}`);
-      //   values.push(device_model);
-      // }
-      // if (division_name !== undefined) {
-      //   updateFields.push(`division_name = $${paramIndex++}`);
-      //   values.push(division_name);
-      // }
+        const updateQuery = `
+          UPDATE hierarchical_items
+          SET ${updateFields.join(", ")}
+          WHERE id = $${values.length}
+        `;
 
-      // if (updateFields.length === 0) {
-      //   logger.warn(`PATCH warning: No fields to update for node ID ${nodeId}`);
-      //   return res.status(400).json({ error: "No fields to update" });
-      // }
+        await client.query(updateQuery, values);
 
-      // const istTimestamp = getIstTimestamp();
-      // updateFields.push(`updated_at = $${paramIndex++}`);
-      // values.push(istTimestamp);
-      // values.push(nodeId);
-      // await withTransaction(async (client) => {
-      //   const query = `UPDATE hierarchical_items SET ${updateFields.join(", ")} WHERE id = $${paramIndex}`;
-      //   const result = await client.query(query, values);
+        // Read updated record
+        const updatedResult = await client.query(
+          `SELECT * FROM hierarchical_items WHERE id = $1`,
+          [nodeId]
+        );
 
-      //   if (result.rowCount === 0) {
-      //     logger.warn(`PATCH warning: No rows updated for node ID ${nodeId}. Current values may match request.`);
-      //     const unchangedNode = await dbGetAsync("SELECT * FROM hierarchical_items WHERE id = $1", [nodeId]);
-      //     return res.status(200).json({
-      //       message: `Node ID ${nodeId} unchanged (no update needed)`,
-      //       node: unchangedNode,
-      //     });
-      //   }
+        const updatedNode = updatedResult.rows[0];
 
-      //   if (isDevice) {
-      //     if (ip_address !== undefined && ip_address !== originalIpAddress && originalIpAddress !== null) {
-      //       await client.query(
-      //         "UPDATE alarm_tb SET ip_address = $1 WHERE node_name = $2 AND ip_address = $3",
-      //         [ip_address, originalName, originalIpAddress]
-      //       );
-      //     }
+        // Notify connected frontend clients
+        io.emit("nodeUpdated", updatedNode);
 
-      //     if (name !== undefined && name !== originalName) {
-      //       await client.query(
-      //         "UPDATE alarm_tb SET node_name = $1 WHERE node_name = $2",
-      //         [name, originalName]
-      //       );
-      //     }
+        // Activity logging
+        try {
+          await new Promise((resolve, reject) => {
+            logUserActivity(pool)((req) => ({
+              action: "UPDATE_NODE",
+              details: JSON.stringify({
+                node_id: nodeId,
+                original_name: originalName,
+                original_ip: originalIpAddress,
+                updated_name: updatedNode.name,
+                updated_ip: updatedNode.ip_address,
+                device_type: updatedNode.device_type,
+                device_model: updatedNode.device_model,
+                division_name: updatedNode.division_name,
+                community: updatedNode.community,
+                user_id: req.user?.id || req.user?.userId,
+                username: req.user?.username,
+              }),
+            }))(req, res, (err) => {
+              if (err) reject(err);
+              else resolve();
+            });
+          });
+        } catch (logError) {
+          logger.error(`Activity logging failed: ${logError.message}`);
+        }
 
-         
-      //   }
-
-      //   const updatedNodeResult = await client.query("SELECT * FROM hierarchical_items WHERE id = $1", [nodeId]);
-      //   const updatedNode = updatedNodeResult.rows[0];
-        
-      //   // Log the activitysssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss
-      //   // Detect if only x/y coordinates were updated — no other changes
-      //     const onlyXYUpdated =
-      //       Object.keys(req.body).every((key) =>
-      //         ["x_coordinate", "y_coordinate"].includes(key)
-      //       ) &&
-      //       (req.body.x_coordinate !== undefined || req.body.y_coordinate !== undefined);
-
-      //     // Skip logging if only coordinates changed
-      //     if (!onlyXYUpdated) {
-      //       await logUserActivity(pool)((req) => ({
-      //         action: "UPDATE_NODE",
-      //         details: {
-      //           nodeId,
-      //           originalName,
-      //           ipAddress: req.ip || req.connection.remoteAddress,
-      //           user_id: req.user?.id,
-      //           username: req.user?.username,
-      //           timestamp: istTimestamp,
-      //         },
-      //       }))(req, null, (err) => {
-      //         if (err) {
-      //           logger.error(`Logging failed for UPDATE_NODE on node ${nodeId}: ${err.message}`);
-      //         }
-      //       });
-      //     }
-
-
-      const updatedNodeResult = await client.query("SELECT * FROM hierarchical_items WHERE id = $1", [nodeId]);
-      const updatedNode = updatedNodeResult.rows[0];
-      io.emit("nodeUpdated", updatedNode);
-      await new Promise((resolve, reject) => {
-  logUserActivity(pool)((req) => ({
-    action: "UPDATE_NODE",
-    details: JSON.stringify({
-      node_id: nodeId,
-      original_name: originalName,
-      original_ip: originalIpAddress,
-      updated_name: updatedNode.name,
-      updated_ip: updatedNode.ip_address,
-      device_type: updatedNode.device_type,
-      device_model: updatedNode.device_model,
-      division_name: updatedNode.division_name,
-      community: updatedNode.community,
-      x_coordinate: updatedNode.x_coordinate,
-      y_coordinate: updatedNode.y_coordinate,
-      ipAddress: req.ip || req.connection?.remoteAddress,
-      user_id: req.user?.id || req.user?.userId,
-      username: req.user?.username,
-    }),
-  }))(req, res, (err) => {
-    if (err) {
-      logger.error(`Logging failed for UPDATE_NODE: ${err.message}`);
-      reject(err);
-    } else {
-      resolve();
-    }
-  });
-});
-      res.status(200).json({
+        return res.status(200).json({
           message: `Node ID ${nodeId} updated successfully`,
           node: updatedNode,
         });
 
-      //   io.emit("nodeUpdated", updatedNode);
-      //   res.status(200).json({
-      //     message: `Node ID ${nodeId} updated successfully`,
-      //     node: updatedNode,
-      //   });
-      // });
-    } catch (err) {
-      logger.error(`PATCH error for node ID ${nodeId}: ${err.message}`);
-      res.status(500).json({ error: "Server error while processing request", details: err.message });
-    }
-    finally {
-       client.release();
-    }
+      } catch (err) {
+        logger.error(`PATCH error for node ID ${nodeId}: ${err.message}`);
 
-  });
+        return res.status(500).json({
+          error: "Server error while processing request",
+          details: err.message,
+        });
+
+      } finally {
+        if (client) client.release();
+      }
+    }
+  );
+
 
 // PATCH /api/hierarchical-data/:nodeId/port-names
 router.patch(
