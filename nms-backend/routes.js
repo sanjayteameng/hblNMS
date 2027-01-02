@@ -2162,7 +2162,25 @@ if (nodeName) {
             "DeviceType" AS model,
             "AlarmID" AS port,
             "Status" AS port_status,
-            "Stn_Location_to" AS connected_to,
+            CASE
+              WHEN peer_device.name IS NULL THEN 'N/A'
+              ELSE peer_device.name || CASE
+                WHEN NULLIF(port_connection.peer_port, '') IS NULL THEN ''
+                ELSE ' — ' || COALESCE(
+                  CASE port_connection.peer_port
+                    WHEN '1' THEN NULLIF(BTRIM(peer_device.input_name1), '')
+                    WHEN '2' THEN NULLIF(BTRIM(peer_device.input_name2), '')
+                    WHEN '3' THEN NULLIF(BTRIM(peer_device.input_name3), '')
+                    WHEN '4' THEN NULLIF(BTRIM(peer_device.input_name4), '')
+                    WHEN '5' THEN NULLIF(BTRIM(peer_device.input_name5), '')
+                    WHEN '6' THEN NULLIF(BTRIM(peer_device.input_name6), '')
+                    WHEN '7' THEN NULLIF(BTRIM(peer_device.input_name7), '')
+                    WHEN '8' THEN NULLIF(BTRIM(peer_device.input_name8), '')
+                  END,
+                  'Port ' || port_connection.peer_port
+                )
+              END
+            END AS connected_to,
             COALESCE(location.name, 'N/A') AS nw_ring,
             "IPAddress" AS ip_address,
             CASE
@@ -2198,6 +2216,38 @@ if (nodeName) {
             ON device.name = alarm."SourceName" AND device.type = 'device'
           LEFT JOIN hierarchical_items AS location
             ON location.id = device.parent_id AND location.type = 'location'
+          LEFT JOIN LATERAL (
+            SELECT connection_row.*
+            FROM connecting_tb AS connection_row
+            WHERE connection_row."Name" = alarm."SourceName"
+            ORDER BY connection_row.id DESC
+            LIMIT 1
+          ) AS connection ON TRUE
+          LEFT JOIN LATERAL (
+            SELECT
+              CASE substring(alarm."AlarmID" FROM '^Port([1-8])$')
+                WHEN '1' THEN connection.port1_device
+                WHEN '2' THEN connection.port2_device
+                WHEN '3' THEN connection.port3_device
+                WHEN '4' THEN connection.port4_device
+                WHEN '5' THEN connection.port5_device
+                WHEN '6' THEN connection.port6_device
+                WHEN '7' THEN connection.port7_device
+                WHEN '8' THEN connection.port8_device
+              END AS peer_device,
+              CASE substring(alarm."AlarmID" FROM '^Port([1-8])$')
+                WHEN '1' THEN connection.port1_no
+                WHEN '2' THEN connection.port2_no
+                WHEN '3' THEN connection.port3_no
+                WHEN '4' THEN connection.port4_no
+                WHEN '5' THEN connection.port5_no
+                WHEN '6' THEN connection.port6_no
+                WHEN '7' THEN connection.port7_no
+                WHEN '8' THEN connection.port8_no
+              END AS peer_port
+          ) AS port_connection ON TRUE
+          LEFT JOIN hierarchical_items AS peer_device
+            ON peer_device.name = port_connection.peer_device AND peer_device.type = 'device'
           LEFT JOIN LATERAL (
             SELECT prior."FirstReportTime", prior."LastReportTime", prior."time_duration"
             FROM unified_alarm_tb AS prior

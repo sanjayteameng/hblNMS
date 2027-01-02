@@ -1431,7 +1431,7 @@ console.log("Status.",Status);
       }
       return statuses;
     } catch (err) {
-      logger.error(`Port status poll failed for ${device.name} (${device.ip_address}): ${err.message}`);
+      // logger.error(`Port status poll failed for ${device.name} (${device.ip_address}): ${err.message}`);
       return [];
     } finally {
       session.close();
